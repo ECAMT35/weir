@@ -161,6 +161,26 @@ pub struct Rect {
     pub height: u32,
 }
 
+impl Rect {
+    /// 判断逻辑坐标点 `(px, py)` 是否落在该矩形的半开区间 `[x, x + width) × [y, y + height)` 内。
+    #[must_use]
+    pub fn contains_point(self, px: i32, py: i32) -> bool {
+        let Some(dx) = px.checked_sub(self.x) else {
+            return false;
+        };
+        let Some(dy) = py.checked_sub(self.y) else {
+            return false;
+        };
+        let Ok(ux) = u32::try_from(dx) else {
+            return false;
+        };
+        let Ok(uy) = u32::try_from(dy) else {
+            return false;
+        };
+        ux < self.width && uy < self.height
+    }
+}
+
 /// 单个 **Tag** 区块的样式配对。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StylePair {
@@ -337,6 +357,183 @@ impl OutputFilterConfig {
     }
 }
 
+/// 指针按键与滚轮输入类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PointerButton {
+    /// 鼠标左键。
+    Left,
+    /// 鼠标中键。
+    Middle,
+    /// 鼠标右键。
+    Right,
+    /// 滚轮向上滚动。
+    ScrollUp,
+    /// 滚轮向下滚动。
+    ScrollDown,
+}
+
+impl PointerButton {
+    /// 返回用于 `{button}` 占位的规范小写名称。
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Middle => "middle",
+            Self::Right => "right",
+            Self::ScrollUp => "scroll_up",
+            Self::ScrollDown => "scroll_down",
+        }
+    }
+}
+
+/// **Bar** 上的交互分区类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BarZone {
+    /// **Tag** 分区。
+    Tags,
+    /// **Layout** 分区。
+    Layout,
+    /// **Mode** 分区。
+    Mode,
+    /// 焦点窗口标题分区。
+    Title,
+    /// **StatusLine** 分区。
+    Status,
+}
+
+/// 坐标命中检测定位到的具体目标区域。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarHitTarget {
+    /// 命中指定编号的可见 **Tag**（含 10–32 高位动态 **Tag**）。
+    Tag(TagNumber),
+    /// 命中 **Layout** 分区。
+    Layout,
+    /// 命中 **Mode** 分区。
+    Mode,
+    /// 命中焦点窗口标题分区。
+    Title,
+    /// 命中 **StatusLine** 分区。
+    Status,
+}
+
+impl BarHitTarget {
+    /// 返回命中的交互分区类型。
+    #[must_use]
+    pub const fn zone(self) -> BarZone {
+        match self {
+            Self::Tag(_) => BarZone::Tags,
+            Self::Layout => BarZone::Layout,
+            Self::Mode => BarZone::Mode,
+            Self::Title => BarZone::Title,
+            Self::Status => BarZone::Status,
+        }
+    }
+}
+
+/// 通过 `zriver_control_v1` 直连发送的单条 River 控制指令参数列表。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiverCommand {
+    /// 按顺序传入 `add_argument` 的参数列表（首项为命令名）。
+    pub args: Vec<String>,
+}
+
+/// 待异步派生的外部命令规格。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecCommand {
+    /// 单字符串 shell 命令（通过 `sh -c` 执行）。
+    Shell(String),
+    /// 显式参数数组（直接派生进程，不经 shell 解释）。
+    Argv(Vec<String>),
+}
+
+/// 配置中声明的指针自定义动作规格（尚未替换运行期占位）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionSpec {
+    /// 直连 `zriver_control_v1` 指令参数模板。
+    River(Vec<String>),
+    /// 外部命令模板。
+    Exec(ExecCommand),
+}
+
+/// 单个按钮在某个分区上的绑定策略。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PointerBinding {
+    /// 使用内置默认交互（**Tag** 左/右/滚轮为内置直连控制，其余分区无操作）。
+    #[default]
+    Default,
+    /// 显式禁用该按钮上的默认动作。
+    Disabled,
+    /// 使用用户自定义指令或外部命令覆写。
+    Custom(ActionSpec),
+}
+
+/// 指针事件经命中检测与占位替换后输出的可执行控制动作。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointerAction {
+    /// 按顺序通过 `zriver_control_v1` 写入参数并执行的一组 River 控制指令。
+    River(Vec<RiverCommand>),
+    /// 异步派生外部命令进程。
+    Exec(ExecCommand),
+}
+
+/// 单个 **Bar** 分区的五类鼠标按键/滚轮绑定。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ZoneBindings {
+    /// 左键点击绑定。
+    pub left: PointerBinding,
+    /// 中键点击绑定。
+    pub middle: PointerBinding,
+    /// 右键点击绑定。
+    pub right: PointerBinding,
+    /// 向上滚轮绑定。
+    pub scroll_up: PointerBinding,
+    /// 向下滚轮绑定。
+    pub scroll_down: PointerBinding,
+}
+
+impl ZoneBindings {
+    /// 获取指定按键或滚轮对应的绑定配置。
+    #[must_use]
+    pub fn get(&self, button: PointerButton) -> &PointerBinding {
+        match button {
+            PointerButton::Left => &self.left,
+            PointerButton::Middle => &self.middle,
+            PointerButton::Right => &self.right,
+            PointerButton::ScrollUp => &self.scroll_up,
+            PointerButton::ScrollDown => &self.scroll_down,
+        }
+    }
+}
+
+/// 全 **Bar** 各分区的鼠标与滚轮交互配置。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PointerConfig {
+    /// **Tag** 分区交互绑定。
+    pub tags: ZoneBindings,
+    /// **Layout** 分区交互绑定。
+    pub layout: ZoneBindings,
+    /// **Mode** 分区交互绑定。
+    pub mode: ZoneBindings,
+    /// 焦点窗口标题分区交互绑定。
+    pub title: ZoneBindings,
+    /// **StatusLine** 分区交互绑定。
+    pub status: ZoneBindings,
+}
+
+impl PointerConfig {
+    /// 获取指定分区的交互绑定集合。
+    #[must_use]
+    pub fn zone(&self, zone: BarZone) -> &ZoneBindings {
+        match zone {
+            BarZone::Tags => &self.tags,
+            BarZone::Layout => &self.layout,
+            BarZone::Mode => &self.mode,
+            BarZone::Title => &self.title,
+            BarZone::Status => &self.status,
+        }
+    }
+}
+
 /// `Weir` 运行时配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarConfig {
@@ -372,6 +569,8 @@ pub struct BarConfig {
     pub status_markup: bool,
     /// 各区块显隐开关。
     pub sections: SectionsConfig,
+    /// 全 **Bar** 各分区的鼠标点击与滚轮交互配置。
+    pub pointer: PointerConfig,
     /// 主题配色。
     pub theme: ThemeConfig,
 }
@@ -395,6 +594,7 @@ impl Default for BarConfig {
             status_eof: StatusEofPolicy::Clear,
             status_markup: true,
             sections: SectionsConfig::default(),
+            pointer: PointerConfig::default(),
             theme: ThemeConfig::default(),
         }
     }
@@ -604,6 +804,49 @@ pub struct BarFrame {
     pub title: Option<TitleSection>,
     /// 当前右侧 **StatusLine** 区块（若为空或已禁用则为 `None`）。
     pub status: Option<StatusSection>,
+}
+
+impl BarFrame {
+    /// 根据逻辑像素坐标 `(x, y)` 执行命中测试，定位所属的 **Bar** 交互分区或具体 **Tag**。
+    #[must_use]
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<BarHitTarget> {
+        if let Some(slot) = self
+            .tags
+            .iter()
+            .find(|slot| slot.bounds.contains_point(x, y))
+        {
+            return Some(BarHitTarget::Tag(slot.number));
+        }
+        if self
+            .layout
+            .as_ref()
+            .is_some_and(|sec| sec.bounds.contains_point(x, y))
+        {
+            return Some(BarHitTarget::Layout);
+        }
+        if self
+            .mode
+            .as_ref()
+            .is_some_and(|sec| sec.bounds.contains_point(x, y))
+        {
+            return Some(BarHitTarget::Mode);
+        }
+        if self
+            .title
+            .as_ref()
+            .is_some_and(|sec| sec.bounds.contains_point(x, y))
+        {
+            return Some(BarHitTarget::Title);
+        }
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|sec| sec.bounds.contains_point(x, y))
+        {
+            return Some(BarHitTarget::Status);
+        }
+        None
+    }
 }
 
 #[cfg(test)]

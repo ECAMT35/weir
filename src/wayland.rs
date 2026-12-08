@@ -11,6 +11,10 @@ use smithay_client_toolkit::output::{OutputData, OutputHandler, OutputInfo, Outp
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
+use smithay_client_toolkit::seat::pointer::{
+    AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, PointerData, PointerEvent, PointerEventKind,
+    PointerHandler,
+};
 use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
@@ -22,14 +26,20 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, dispatch2::Dispatch2};
 use tracing::{debug, error, info, warn};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_seat, wl_shm, wl_surface};
+use wayland_client::protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface};
 use wayland_client::{Connection, Proxy, QueueHandle};
 
 use crate::RunOptions;
 use crate::config;
 use crate::engine::BarEngine;
 use crate::error::WeirError;
-use crate::model::{BarConfig, BarFrame, BarPosition, CompositorEvent, OutputId, SeatId, TagMask};
+use crate::model::{
+    BarConfig, BarFrame, BarPosition, CompositorEvent, OutputId, PointerAction, PointerButton,
+    SeatId, TagMask,
+};
+use crate::process::ProcessReaper;
+use crate::protocol::river_control::zriver_command_callback_v1::{self, ZriverCommandCallbackV1};
+use crate::protocol::river_control::zriver_control_v1::{self, ZriverControlV1};
 use crate::protocol::river_status::zriver_output_status_v1::{self, ZriverOutputStatusV1};
 use crate::protocol::river_status::zriver_seat_status_v1::{self, ZriverSeatStatusV1};
 use crate::protocol::river_status::zriver_status_manager_v1::{self, ZriverStatusManagerV1};
@@ -75,6 +85,13 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
                 "缺少 zriver_status_manager_v1 全局对象（确认正运行在 river-classic 下）: {err}"
             ))
         })?;
+    let river_control: Option<ZriverControlV1> = match globals.bind(&qh, 1..=1, RiverControlData) {
+        Ok(control) => Some(control),
+        Err(err) => {
+            warn!(error = %err, "缺少 zriver_control_v1 全局对象，River 直连点击控制不可用");
+            None
+        }
+    };
 
     let mut event_loop: EventLoop<WeirApp> = EventLoop::try_new()
         .map_err(|err| WeirError::Wayland(format!("创建 calloop 事件循环失败: {err}")))?;
@@ -83,16 +100,18 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         .insert(event_loop.handle())
         .map_err(|err| WeirError::Wayland(format!("挂载 Wayland 事件源失败: {err}")))?;
 
-    let sighup_source = Signals::new(&[Signal::SIGHUP])
-        .map_err(|err| WeirError::Wayland(format!("注册 SIGHUP 信号源失败: {err}")))?;
+    let signal_source = Signals::new(&[Signal::SIGHUP, Signal::SIGCHLD])
+        .map_err(|err| WeirError::Wayland(format!("注册 SIGHUP/SIGCHLD 信号源失败: {err}")))?;
     event_loop
         .handle()
-        .insert_source(sighup_source, |event, _, app| {
-            if event.signal() == Signal::SIGHUP {
-                app.reload_config();
+        .insert_source(signal_source, |event, _, app| match event.signal() {
+            Signal::SIGHUP => app.reload_config(),
+            Signal::SIGCHLD => {
+                app.process_reaper.reap();
             }
+            _ => {}
         })
-        .map_err(|err| WeirError::Wayland(format!("挂载 SIGHUP 事件源失败: {err}")))?;
+        .map_err(|err| WeirError::Wayland(format!("挂载 SIGHUP/SIGCHLD 事件源失败: {err}")))?;
 
     let mut engine = BarEngine::new(config);
     engine.set_output_override(options.outputs);
@@ -107,13 +126,16 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         layer_shell,
         shm,
         river_status_manager,
+        river_control,
         config_path: options.config,
         cli_fifo: options.fifo,
         engine,
         renderer: BarRenderer::new(),
         status_input: StatusInputController::new(event_loop.handle()),
+        process_reaper: ProcessReaper::new(),
         bars: HashMap::new(),
         seat_statuses: HashMap::new(),
+        seat_pointers: HashMap::new(),
     };
 
     let initial_seats: Vec<_> = app.seat_state.seats().collect();
@@ -127,6 +149,7 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
 
     event_loop
         .run(None, &mut app, |app| {
+            app.process_reaper.reap();
             app.redraw_if_dirty();
         })
         .map_err(|err| WeirError::Wayland(format!("calloop 事件循环异常退出: {err}")))?;
@@ -142,6 +165,7 @@ struct ActiveBar {
     layer: LayerSurface,
     pool: SlotPool,
     active_buffer: Option<Buffer>,
+    last_frame: Option<BarFrame>,
     width: u32,
     height: u32,
     configured: bool,
@@ -161,6 +185,7 @@ impl ActiveBar {
         };
 
         if self.commit_frame(&frame, engine.config(), renderer) {
+            self.last_frame = Some(frame);
             self.dirty = false;
             return true;
         }
@@ -228,6 +253,89 @@ impl Drop for ActiveSeat {
     }
 }
 
+/// 单个 **Seat** 的指针句柄与滚轮累计状态。
+struct SeatPointerState {
+    pointer: wl_pointer::WlPointer,
+    scroll_accum: ScrollAccumulator,
+}
+
+impl SeatPointerState {
+    fn new(pointer: wl_pointer::WlPointer) -> Self {
+        Self {
+            pointer,
+            scroll_accum: ScrollAccumulator::default(),
+        }
+    }
+}
+
+impl Drop for SeatPointerState {
+    fn drop(&mut self) {
+        if self.pointer.version() >= 3 {
+            self.pointer.release();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ScrollAccumulator {
+    v120: i32,
+    abs: f64,
+}
+
+impl ScrollAccumulator {
+    fn reset(&mut self) {
+        self.v120 = 0;
+        self.abs = 0.0;
+    }
+
+    fn push_vertical(&mut self, vertical: &AxisScroll) -> Vec<PointerButton> {
+        const MAX_STEPS_PER_EVENT: usize = 8;
+        const ABS_STEP_PX: f64 = 15.0;
+        let mut steps = Vec::new();
+
+        if vertical.discrete != 0 {
+            self.reset();
+            let button = if vertical.discrete < 0 {
+                PointerButton::ScrollUp
+            } else {
+                PointerButton::ScrollDown
+            };
+            let count = vertical.discrete.unsigned_abs() as usize;
+            for _ in 0..count.min(MAX_STEPS_PER_EVENT) {
+                steps.push(button);
+            }
+        } else if vertical.value120 != 0 {
+            self.abs = 0.0;
+            self.v120 = self.v120.saturating_add(vertical.value120);
+            while self.v120 <= -120 && steps.len() < MAX_STEPS_PER_EVENT {
+                steps.push(PointerButton::ScrollUp);
+                self.v120 += 120;
+            }
+            while self.v120 >= 120 && steps.len() < MAX_STEPS_PER_EVENT {
+                steps.push(PointerButton::ScrollDown);
+                self.v120 -= 120;
+            }
+        } else if vertical.absolute != 0.0 && vertical.absolute.is_finite() {
+            self.v120 = 0;
+            self.abs += vertical.absolute;
+            while self.abs <= -ABS_STEP_PX && steps.len() < MAX_STEPS_PER_EVENT {
+                steps.push(PointerButton::ScrollUp);
+                self.abs += ABS_STEP_PX;
+            }
+            while self.abs >= ABS_STEP_PX && steps.len() < MAX_STEPS_PER_EVENT {
+                steps.push(PointerButton::ScrollDown);
+                self.abs -= ABS_STEP_PX;
+            }
+        }
+
+        if vertical.stop {
+            self.reset();
+        }
+
+        steps
+    }
+}
+
 struct WeirApp {
     conn: Connection,
     qh: QueueHandle<Self>,
@@ -238,13 +346,24 @@ struct WeirApp {
     layer_shell: LayerShell,
     shm: Shm,
     river_status_manager: ZriverStatusManagerV1,
+    river_control: Option<ZriverControlV1>,
     config_path: Option<PathBuf>,
     cli_fifo: Option<PathBuf>,
     engine: BarEngine,
     renderer: BarRenderer,
     status_input: StatusInputController<Self>,
+    process_reaper: ProcessReaper,
     bars: HashMap<OutputId, ActiveBar>,
     seat_statuses: HashMap<SeatId, ActiveSeat>,
+    seat_pointers: HashMap<SeatId, SeatPointerState>,
+}
+
+impl Drop for WeirApp {
+    fn drop(&mut self) {
+        if let Some(control) = self.river_control.take() {
+            control.destroy();
+        }
+    }
 }
 
 impl StatusInputTarget for WeirApp {
@@ -355,6 +474,7 @@ impl WeirApp {
                 layer,
                 pool,
                 active_buffer: None,
+                last_frame: None,
                 width: initial_width,
                 height: bar_height,
                 configured: false,
@@ -456,6 +576,77 @@ impl WeirApp {
             }
         }
     }
+
+    /// 命中测试指针所在 **Bar** 布局帧并通过 `zriver_control_v1` 或外部命令执行对应动作。
+    ///
+    /// 若向 `zriver_control_v1` 发送了控制请求，返回 `true` 提示调用方刷新 Wayland 队列。
+    fn dispatch_pointer_action(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        output_id: OutputId,
+        seat_id: SeatId,
+        wl_seat: &wl_seat::WlSeat,
+        position: (f64, f64),
+        button: PointerButton,
+    ) -> bool {
+        let Some((lx, ly)) = logical_coords_to_i32(position) else {
+            return false;
+        };
+        let Some(frame) = self
+            .bars
+            .get(&output_id)
+            .and_then(|bar| bar.last_frame.as_ref())
+        else {
+            return false;
+        };
+
+        let Some(action) = self.engine.handle_pointer(frame, seat_id, lx, ly, button) else {
+            return false;
+        };
+
+        match action {
+            PointerAction::River(commands) => {
+                let Some(control) = self.river_control.as_ref() else {
+                    warn!("收到 River 指针动作但合成器未提供 zriver_control_v1 全局对象");
+                    return false;
+                };
+                for cmd in commands {
+                    for arg in cmd.args {
+                        control.add_argument(arg);
+                    }
+                    control.run_command(wl_seat, qh, RiverCommandCallbackData);
+                }
+                true
+            }
+            PointerAction::Exec(exec_cmd) => {
+                self.process_reaper.spawn(&exec_cmd);
+                false
+            }
+        }
+    }
+}
+
+fn logical_coords_to_i32(position: (f64, f64)) -> Option<(i32, i32)> {
+    let (x, y) = position;
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x >= f64::from(i32::MAX)
+        || y >= f64::from(i32::MAX)
+    {
+        return None;
+    }
+    Some((x.floor() as i32, y.floor() as i32))
+}
+
+fn map_wayland_button(button: u32) -> Option<PointerButton> {
+    match button {
+        BTN_LEFT => Some(PointerButton::Left),
+        BTN_MIDDLE => Some(PointerButton::Middle),
+        BTN_RIGHT => Some(PointerButton::Right),
+        _ => None,
+    }
 }
 
 /// 重新加载配置并更新 `BarEngine`；若加载或校验失败，保持原配置不变。
@@ -483,6 +674,46 @@ fn apply_layer_geometry(layer: &LayerSurface, config: &BarConfig, bar_height: u3
         i32::try_from(config.margin.left).unwrap_or(i32::MAX),
     );
     layer.commit();
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RiverControlData;
+
+impl Dispatch2<ZriverControlV1, WeirApp> for RiverControlData {
+    fn event(
+        &self,
+        _state: &mut WeirApp,
+        _proxy: &ZriverControlV1,
+        _event: zriver_control_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<WeirApp>,
+    ) {
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RiverCommandCallbackData;
+
+impl Dispatch2<ZriverCommandCallbackV1, WeirApp> for RiverCommandCallbackData {
+    fn event(
+        &self,
+        _state: &mut WeirApp,
+        _proxy: &ZriverCommandCallbackV1,
+        event: zriver_command_callback_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<WeirApp>,
+    ) {
+        match event {
+            zriver_command_callback_v1::Event::Success { output } => {
+                if !output.is_empty() {
+                    debug!(output = %output, "river-control-unstable-v1 指令执行成功");
+                }
+            }
+            zriver_command_callback_v1::Event::Failure { failure_message } => {
+                warn!(message = %failure_message, "river-control-unstable-v1 指令执行失败");
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -756,26 +987,124 @@ impl SeatHandler for WeirApp {
     fn new_capability(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _seat: wl_seat::WlSeat,
-        _capability: Capability,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
     ) {
+        if capability == Capability::Pointer {
+            let seat_id = SeatId(seat.id().protocol_id());
+            if !self.seat_pointers.contains_key(&seat_id) {
+                match self.seat_state.get_pointer(qh, &seat) {
+                    Ok(pointer) => {
+                        self.seat_pointers
+                            .insert(seat_id, SeatPointerState::new(pointer));
+                        debug!(seat_id = seat_id.0, "已为 Seat 绑定 wl_pointer");
+                    }
+                    Err(err) => {
+                        warn!(seat_id = seat_id.0, error = %err, "绑定 wl_pointer 失败");
+                    }
+                }
+            }
+        }
     }
 
     fn remove_capability(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _seat: wl_seat::WlSeat,
-        _capability: Capability,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
     ) {
+        if capability == Capability::Pointer {
+            let seat_id = SeatId(seat.id().protocol_id());
+            if self.seat_pointers.remove(&seat_id).is_some() {
+                debug!(seat_id = seat_id.0, "已释放 Seat 的 wl_pointer");
+            }
+        }
     }
 
     fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         let seat_id = SeatId(seat.id().protocol_id());
+        self.seat_pointers.remove(&seat_id);
         self.seat_statuses.remove(&seat_id);
         self.apply_seat_event(CompositorEvent::SeatRemoved { seat_id });
         debug!(seat_id = seat_id.0, "已移除 Seat 及状态监听");
+    }
+}
+
+impl PointerHandler for WeirApp {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let Some(wl_seat) = pointer.data::<PointerData<()>>().map(PointerData::seat) else {
+            return;
+        };
+        let seat_id = SeatId(wl_seat.id().protocol_id());
+        let mut needs_flush = false;
+
+        for event in events {
+            let Some(output_id) = self
+                .bars
+                .iter()
+                .find(|(_, bar)| bar.layer.wl_surface() == &event.surface)
+                .map(|(&id, _)| id)
+            else {
+                continue;
+            };
+
+            match &event.kind {
+                PointerEventKind::Press { button, .. } => {
+                    let Some(ptr_button) = map_wayland_button(*button) else {
+                        continue;
+                    };
+                    if self.dispatch_pointer_action(
+                        qh,
+                        output_id,
+                        seat_id,
+                        wl_seat,
+                        event.position,
+                        ptr_button,
+                    ) {
+                        needs_flush = true;
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    let steps = self
+                        .seat_pointers
+                        .get_mut(&seat_id)
+                        .map(|state| state.scroll_accum.push_vertical(vertical))
+                        .unwrap_or_default();
+                    for step in steps {
+                        if self.dispatch_pointer_action(
+                            qh,
+                            output_id,
+                            seat_id,
+                            wl_seat,
+                            event.position,
+                            step,
+                        ) {
+                            needs_flush = true;
+                        }
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if let Some(state) = self.seat_pointers.get_mut(&seat_id) {
+                        state.scroll_accum.reset();
+                    }
+                }
+                PointerEventKind::Enter { .. }
+                | PointerEventKind::Motion { .. }
+                | PointerEventKind::Release { .. } => {}
+            }
+        }
+
+        if needs_flush && let Err(err) = self.conn.flush() {
+            warn!("刷新 zriver_control_v1 请求队列失败: {err}");
+        }
     }
 }
 
@@ -834,5 +1163,45 @@ mod tests {
         assert_eq!(engine.config(), &before_invalid);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn maps_wayland_buttons_coords_and_accumulates_scroll_detents() {
+        assert_eq!(map_wayland_button(BTN_LEFT), Some(PointerButton::Left));
+        assert_eq!(map_wayland_button(BTN_MIDDLE), Some(PointerButton::Middle));
+        assert_eq!(map_wayland_button(BTN_RIGHT), Some(PointerButton::Right));
+        assert_eq!(map_wayland_button(0x113), None);
+
+        assert_eq!(logical_coords_to_i32((12.9, 5.1)), Some((12, 5)));
+        assert_eq!(logical_coords_to_i32((-0.1, 5.0)), None);
+        assert_eq!(logical_coords_to_i32((f64::NAN, 5.0)), None);
+
+        let mut accum = ScrollAccumulator::default();
+        // 高精度滚轮累计 60 + 60 = 120 触发一次 ScrollUp
+        assert!(
+            accum
+                .push_vertical(&AxisScroll {
+                    value120: -60,
+                    ..Default::default()
+                })
+                .is_empty()
+        );
+        assert_eq!(
+            accum.push_vertical(&AxisScroll {
+                value120: -60,
+                ..Default::default()
+            }),
+            vec![PointerButton::ScrollUp]
+        );
+
+        // 离散滚轮直接触发对应次数
+        assert_eq!(
+            accum.push_vertical(&AxisScroll {
+                discrete: 2,
+                value120: 240,
+                ..Default::default()
+            }),
+            vec![PointerButton::ScrollDown, PointerButton::ScrollDown]
+        );
     }
 }

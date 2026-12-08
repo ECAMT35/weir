@@ -1,9 +1,11 @@
 //! Core Bar Engine 公共接缝集成测试（不依赖 Wayland 合成器）。
 
+use weir::config::parse_config_str;
 use weir::engine::{BarEngine, TextMeasurer};
 use weir::model::{
-    BarConfig, Color, CompositorEvent, OutputId, SeatId, StatusEofPolicy, StatusSegment, TagMask,
-    TagNumber, TagVisualState,
+    BarConfig, BarHitTarget, Color, CompositorEvent, ExecCommand, OutputId, PointerAction,
+    PointerButton, RiverCommand, SeatId, StatusEofPolicy, StatusSegment, TagMask, TagNumber,
+    TagVisualState,
 };
 
 struct FixedWidthMeasurer {
@@ -1076,4 +1078,377 @@ fn differentiates_multi_output_multi_seat_focus_supports_mirror_and_cleans_hotpl
     assert_eq!(fd.mode.as_ref().map(|m| m.text.as_str()), Some("resize"));
     assert_eq!(fd.title.as_ref().map(|t| t.text.as_str()), Some("Neovim"));
     assert_eq!(fd.status.as_ref().map(|s| s.text.as_str()), Some("CPU 42%"));
+}
+
+#[test]
+fn maps_hit_bounds_and_default_tag_pointer_actions_across_outputs() {
+    let mut engine = BarEngine::new(BarConfig::default());
+    let out_a = OutputId(1);
+    let out_b = OutputId(2);
+    let seat_1 = SeatId(10);
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out_a });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out_a,
+        name: Some("DP-1".into()),
+    });
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out_b });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out_b,
+        name: Some("HDMI-A-1".into()),
+    });
+
+    engine.apply_event(CompositorEvent::SeatAdded { seat_id: seat_1 });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat_1,
+        output_id: out_a,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat_1,
+        name: "normal".into(),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat_1,
+        title: "Terminal".into(),
+    });
+
+    // out_a 上包含默认 1–9 与高位动态 Tag 12，当前聚焦 Tag 9
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: out_a,
+        tags: TagMask(1 << 8),
+    });
+    engine.apply_event(CompositorEvent::OutputViewTags {
+        output_id: out_a,
+        view_tags: vec![TagMask(1 << 11)],
+    });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: out_a,
+        name: Some("rivertile".into()),
+    });
+    engine.update_status_line("RAM 4G");
+
+    let frame_a = engine
+        .build_frame(out_a, 1280, 26, &mut measurer)
+        .expect("out_a frame");
+
+    // 1. 验证各分区精确命中矩形及空白间隙/越界不命中
+    assert_eq!(frame_a.tags.len(), 10);
+    let tag3_bounds = frame_a.tags[2].bounds;
+    let tag12_slot = frame_a.tags.last().expect("high tag 12");
+    assert_eq!(tag12_slot.number, TagNumber::new(12).expect("tag 12"));
+
+    assert_eq!(
+        frame_a.hit_test(tag3_bounds.x, 0),
+        Some(BarHitTarget::Tag(TagNumber::new(3).expect("tag 3")))
+    );
+    // 半开区间边界：右边界点 x + width 属于相邻区块而非当前区块
+    assert_eq!(
+        frame_a.hit_test(tag3_bounds.x + tag3_bounds.width as i32, 0),
+        Some(BarHitTarget::Tag(TagNumber::new(4).expect("tag 4")))
+    );
+    assert_eq!(
+        frame_a.hit_test(tag12_slot.bounds.x + 1, 12),
+        Some(BarHitTarget::Tag(TagNumber::new(12).expect("tag 12")))
+    );
+
+    let layout_bounds = frame_a.layout.as_ref().expect("layout").bounds;
+    let mode_bounds = frame_a.mode.as_ref().expect("mode").bounds;
+    let title_bounds = frame_a.title.as_ref().expect("title").bounds;
+    let status_bounds = frame_a.status.as_ref().expect("status").bounds;
+
+    assert_eq!(
+        frame_a.hit_test(layout_bounds.x + 2, 10),
+        Some(BarHitTarget::Layout)
+    );
+    assert_eq!(
+        frame_a.hit_test(mode_bounds.x + 2, 10),
+        Some(BarHitTarget::Mode)
+    );
+    assert_eq!(
+        frame_a.hit_test(title_bounds.x + 2, 10),
+        Some(BarHitTarget::Title)
+    );
+    assert_eq!(
+        frame_a.hit_test(status_bounds.x + 2, 10),
+        Some(BarHitTarget::Status)
+    );
+
+    // 标题与右侧 StatusLine 之间的留白及表面外坐标不命中任何分区
+    let gap_x = title_bounds.x + title_bounds.width as i32 + 5;
+    assert!(gap_x < status_bounds.x);
+    assert_eq!(frame_a.hit_test(gap_x, 10), None);
+    assert_eq!(frame_a.hit_test(-1, 10), None);
+    assert_eq!(frame_a.hit_test(10, 26), None);
+
+    // 2. 默认 Tag 左键聚焦、右键反选、中键无操作
+    assert_eq!(
+        engine.handle_pointer(&frame_a, seat_1, tag3_bounds.x + 1, 5, PointerButton::Left),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["set-focused-tags".into(), "4".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(
+            &frame_a,
+            seat_1,
+            tag12_slot.bounds.x + 1,
+            5,
+            PointerButton::Left
+        ),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["set-focused-tags".into(), "2048".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame_a, seat_1, tag3_bounds.x + 1, 5, PointerButton::Right),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["toggle-focused-tags".into(), "4".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(
+            &frame_a,
+            seat_1,
+            tag3_bounds.x + 1,
+            5,
+            PointerButton::Middle
+        ),
+        None
+    );
+
+    // 3. 滚轮前后轮询（包含高位动态 Tag 与首尾回绕）
+    assert_eq!(
+        engine.handle_pointer(
+            &frame_a,
+            seat_1,
+            tag3_bounds.x + 1,
+            5,
+            PointerButton::ScrollDown
+        ),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["set-focused-tags".into(), "2048".into()],
+        }]))
+    );
+
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: out_a,
+        tags: TagMask(1 << 11),
+    });
+    let frame_a_tag12 = engine
+        .build_frame(out_a, 1280, 26, &mut measurer)
+        .expect("out_a tag12 frame");
+    assert_eq!(
+        engine.handle_pointer(
+            &frame_a_tag12,
+            seat_1,
+            tag3_bounds.x + 1,
+            5,
+            PointerButton::ScrollDown
+        ),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["set-focused-tags".into(), "1".into()],
+        }]))
+    );
+
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: out_a,
+        tags: TagMask(1 << 0),
+    });
+    let frame_a_tag1 = engine
+        .build_frame(out_a, 1280, 26, &mut measurer)
+        .expect("out_a tag1 frame");
+    assert_eq!(
+        engine.handle_pointer(
+            &frame_a_tag1,
+            seat_1,
+            tag3_bounds.x + 1,
+            5,
+            PointerButton::ScrollUp
+        ),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["set-focused-tags".into(), "2048".into()],
+        }]))
+    );
+
+    // 4. 多 Output 跨屏点击：Seat 1 当前聚焦 out_a，点击 out_b 时先 focus-output 再切换 Tag
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: out_b,
+        tags: TagMask(1 << 0),
+    });
+    let frame_b = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("out_b frame");
+    let tag2_b = frame_b.tags[1].bounds;
+    assert_eq!(
+        engine.handle_pointer(&frame_b, seat_1, tag2_b.x + 1, 5, PointerButton::Left),
+        Some(PointerAction::River(vec![
+            RiverCommand {
+                args: vec!["focus-output".into(), "HDMI-A-1".into()],
+            },
+            RiverCommand {
+                args: vec!["set-focused-tags".into(), "2".into()],
+            },
+        ]))
+    );
+}
+
+#[test]
+fn resolves_custom_zone_bindings_none_overrides_and_single_pass_placeholders() {
+    let toml = r##"
+hide_empty_tags = true
+tag_labels = ["󰣇", "󰈹", ""]
+
+[pointer.tags]
+left = { river = ["set-view-tags", "{tag_mask}"] }
+right = "none"
+middle = { exec = ["notify-send", "Tag {tag} ({tag_label})", "{output}:{seat_id}:{button}"] }
+
+[pointer.layout]
+left = { river = ["send-layout-cmd", "{layout}", "main-location next"] }
+scroll_up = { river = ["send-layout-cmd", "{layout}", "main-ratio +0.05"] }
+
+[pointer.mode]
+right = { river = ["enter-mode", "normal"] }
+
+[pointer.title]
+left = { exec = ["echo-title", "{title}", "{unknown_brace}"] }
+
+[pointer.status]
+left = { exec = "notify-send '{status}' '{output}'" }
+scroll_down = { river = ["spawn", "foot"] }
+"##;
+
+    let config = parse_config_str(toml).expect("valid config");
+    let mut engine = BarEngine::new(config);
+    let out = OutputId(7);
+    let seat = SeatId(42);
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out,
+        name: Some("DP-3".into()),
+    });
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: out,
+        tags: TagMask(1 << 0),
+    });
+    engine.apply_event(CompositorEvent::OutputViewTags {
+        output_id: out,
+        view_tags: vec![TagMask(1 << 2), TagMask(1 << 10)], // Tag 1, Tag 3, Tag 11 可见
+    });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: out,
+        name: Some("rivertile".into()),
+    });
+    engine.apply_event(CompositorEvent::SeatAdded { seat_id: seat });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: out,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "resize".into(),
+    });
+    // 故意在标题中嵌入 "{output}" 字样，验证单遍替换不会发生二次展开
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Editor {output} very long title that will be truncated in narrow bar".into(),
+    });
+    engine.update_status_line("VOL 80%");
+
+    let frame = engine
+        .build_frame(out, 640, 26, &mut measurer)
+        .expect("frame should build");
+    assert_eq!(frame.tags.len(), 3); // Tag 1, Tag 3, Tag 11
+
+    let tag3 = &frame.tags[1];
+    assert_eq!(tag3.number, TagNumber::new(3).expect("tag 3"));
+    let layout_bounds = frame.layout.as_ref().expect("layout").bounds;
+    let mode_bounds = frame.mode.as_ref().expect("mode").bounds;
+    let title_bounds = frame.title.as_ref().expect("title").bounds;
+    let status_bounds = frame.status.as_ref().expect("status").bounds;
+
+    // 1. Tag 区覆写：left 改为 set-view-tags；right 为 "none" 禁用默认反选；middle 替换为 Tag/Output/Seat/Button；未覆写的 scroll_down 仍按 hide_empty_tags 可见列表轮询（1 -> 3）
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, tag3.bounds.x + 1, 5, PointerButton::Left),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["set-view-tags".into(), "4".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, tag3.bounds.x + 1, 5, PointerButton::Right),
+        None
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, tag3.bounds.x + 1, 5, PointerButton::Middle),
+        Some(PointerAction::Exec(ExecCommand::Argv(vec![
+            "notify-send".into(),
+            "Tag 3 ()".into(),
+            "DP-3:42:middle".into(),
+        ])))
+    );
+    assert_eq!(
+        engine.handle_pointer(
+            &frame,
+            seat,
+            tag3.bounds.x + 1,
+            5,
+            PointerButton::ScrollDown
+        ),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["set-focused-tags".into(), "4".into()],
+        }]))
+    );
+
+    // 2. Layout、Mode、Title、Status 各分区命中与占位替换
+    assert_eq!(
+        engine.handle_pointer(
+            &frame,
+            seat,
+            layout_bounds.x + 1,
+            5,
+            PointerButton::ScrollUp
+        ),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec![
+                "send-layout-cmd".into(),
+                "rivertile".into(),
+                "main-ratio +0.05".into(),
+            ],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, mode_bounds.x + 1, 5, PointerButton::Right),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["enter-mode".into(), "normal".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, title_bounds.x + 1, 5, PointerButton::Left),
+        Some(PointerAction::Exec(ExecCommand::Argv(vec![
+            "echo-title".into(),
+            "Editor {output} very long title that will be truncated in narrow bar".into(),
+            "{unknown_brace}".into(),
+        ])))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, status_bounds.x + 1, 5, PointerButton::Left),
+        Some(PointerAction::Exec(ExecCommand::Shell(
+            "notify-send 'VOL 80%' 'DP-3'".into(),
+        )))
+    );
+    assert_eq!(
+        engine.handle_pointer(
+            &frame,
+            seat,
+            status_bounds.x + 1,
+            5,
+            PointerButton::ScrollDown
+        ),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["spawn".into(), "foot".into()],
+        }]))
+    );
 }

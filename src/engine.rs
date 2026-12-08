@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{
-    BarConfig, BarFrame, CompositorEvent, LayoutSection, ModeSection, OutputId, Rect, SeatId,
-    StatusEofPolicy, StatusSection, TagMask, TagNumber, TagSlot, TagVisualState, TitleSection,
+    ActionSpec, BarConfig, BarFrame, BarHitTarget, CompositorEvent, ExecCommand, LayoutSection,
+    ModeSection, OutputId, PointerAction, PointerBinding, PointerButton, Rect, RiverCommand,
+    SeatId, StatusEofPolicy, StatusSection, TagMask, TagNumber, TagSlot, TagVisualState,
+    TitleSection,
 };
 use crate::status_markup::scan_status_segments;
 
@@ -125,6 +127,15 @@ impl BarEngine {
         self.seats
             .values()
             .find(|seat| seat.focused_output == Some(output_id))
+    }
+
+    fn display_seat_for(&self, output_id: OutputId) -> Option<&SeatState> {
+        self.focused_seat_for(output_id).or_else(|| {
+            self.config
+                .mirror_focus
+                .then(|| self.mirror_seat())
+                .flatten()
+        })
     }
 
     fn mirror_seat(&self) -> Option<&SeatState> {
@@ -275,12 +286,7 @@ impl BarEngine {
         let tags_right = layout_cursor.cursor_x;
         let focused_seat = self.focused_seat_for(output_id);
         let focused = focused_seat.is_some();
-        let display_seat = focused_seat.or_else(|| {
-            self.config
-                .mirror_focus
-                .then(|| self.mirror_seat())
-                .flatten()
-        });
+        let display_seat = self.display_seat_for(output_id);
 
         let mut layout = allocate_left_section(
             self.config.sections.layout,
@@ -409,6 +415,231 @@ impl BarEngine {
             status,
         })
     }
+
+    /// 处理指定 **Bar** 布局帧上的指针点击或滚轮事件，返回待执行的控制动作。
+    #[must_use]
+    pub fn handle_pointer(
+        &self,
+        frame: &BarFrame,
+        seat_id: SeatId,
+        x: i32,
+        y: i32,
+        button: PointerButton,
+    ) -> Option<PointerAction> {
+        let target = frame.hit_test(x, y)?;
+        let output = self.outputs.get(&frame.output_id)?;
+        let seat = self.seats.get(&seat_id);
+        let binding = self.config.pointer.zone(target.zone()).get(button);
+
+        match binding {
+            PointerBinding::Disabled => None,
+            PointerBinding::Default => {
+                self.resolve_default_pointer_action(frame, output, seat, target, button)
+            }
+            PointerBinding::Custom(spec) => Some(
+                self.resolve_custom_pointer_action(frame, output, seat_id, target, button, spec),
+            ),
+        }
+    }
+
+    fn resolve_custom_pointer_action(
+        &self,
+        frame: &BarFrame,
+        output: &OutputState,
+        seat_id: SeatId,
+        target: BarHitTarget,
+        button: PointerButton,
+        spec: &ActionSpec,
+    ) -> PointerAction {
+        let display_seat = self.display_seat_for(frame.output_id);
+        let (tag_str, tag_mask_str, tag_label) = match target {
+            BarHitTarget::Tag(tag) => (
+                tag.get().to_string(),
+                TagMask::from_tag(tag).0.to_string(),
+                frame
+                    .tags
+                    .iter()
+                    .find(|slot| slot.number == tag)
+                    .map_or("", |slot| slot.label.as_str()),
+            ),
+            _ => (String::new(), String::new(), ""),
+        };
+
+        let ctx = PlaceholderContext {
+            tag: &tag_str,
+            tag_mask: &tag_mask_str,
+            tag_label,
+            output: output.name.as_deref().unwrap_or(""),
+            output_id: &frame.output_id.0.to_string(),
+            seat_id: &seat_id.0.to_string(),
+            layout: output.layout_name.as_deref().unwrap_or(""),
+            mode: display_seat.and_then(|s| s.mode.as_deref()).unwrap_or(""),
+            title: display_seat
+                .and_then(|s| s.focused_view.as_deref())
+                .unwrap_or(""),
+            status: self.status_line.as_deref().unwrap_or(""),
+            button: button.as_str(),
+        };
+
+        match spec {
+            ActionSpec::River(args) => PointerAction::River(vec![RiverCommand {
+                args: args
+                    .iter()
+                    .map(|arg| expand_placeholders(arg, &ctx))
+                    .collect(),
+            }]),
+            ActionSpec::Exec(ExecCommand::Shell(cmd)) => {
+                PointerAction::Exec(ExecCommand::Shell(expand_placeholders(cmd, &ctx)))
+            }
+            ActionSpec::Exec(ExecCommand::Argv(args)) => PointerAction::Exec(ExecCommand::Argv(
+                args.iter()
+                    .map(|arg| expand_placeholders(arg, &ctx))
+                    .collect(),
+            )),
+        }
+    }
+
+    fn resolve_default_pointer_action(
+        &self,
+        frame: &BarFrame,
+        output: &OutputState,
+        seat: Option<&SeatState>,
+        target: BarHitTarget,
+        button: PointerButton,
+    ) -> Option<PointerAction> {
+        let BarHitTarget::Tag(tag) = target else {
+            return None;
+        };
+
+        let tag_cmd = match button {
+            PointerButton::Left => RiverCommand {
+                args: vec![
+                    "set-focused-tags".to_string(),
+                    TagMask::from_tag(tag).0.to_string(),
+                ],
+            },
+            PointerButton::Right => RiverCommand {
+                args: vec![
+                    "toggle-focused-tags".to_string(),
+                    TagMask::from_tag(tag).0.to_string(),
+                ],
+            },
+            PointerButton::ScrollUp => {
+                let target_tag = cycle_visible_tag(&frame.tags, output.focused_tags, -1)?;
+                RiverCommand {
+                    args: vec![
+                        "set-focused-tags".to_string(),
+                        TagMask::from_tag(target_tag).0.to_string(),
+                    ],
+                }
+            }
+            PointerButton::ScrollDown => {
+                let target_tag = cycle_visible_tag(&frame.tags, output.focused_tags, 1)?;
+                RiverCommand {
+                    args: vec![
+                        "set-focused-tags".to_string(),
+                        TagMask::from_tag(target_tag).0.to_string(),
+                    ],
+                }
+            }
+            PointerButton::Middle => return None,
+        };
+
+        let mut commands = Vec::new();
+        let needs_focus_output = seat
+            .and_then(|s| s.focused_output)
+            .is_some_and(|focused_id| focused_id != frame.output_id);
+        if needs_focus_output && let Some(name) = output.name.as_deref() {
+            commands.push(RiverCommand {
+                args: vec!["focus-output".to_string(), name.to_string()],
+            });
+        }
+        commands.push(tag_cmd);
+        Some(PointerAction::River(commands))
+    }
+}
+
+struct PlaceholderContext<'a> {
+    tag: &'a str,
+    tag_mask: &'a str,
+    tag_label: &'a str,
+    output: &'a str,
+    output_id: &'a str,
+    seat_id: &'a str,
+    layout: &'a str,
+    mode: &'a str,
+    title: &'a str,
+    status: &'a str,
+    button: &'a str,
+}
+
+impl PlaceholderContext<'_> {
+    fn resolve(&self, key: &str) -> Option<&str> {
+        match key {
+            "tag" => Some(self.tag),
+            "tag_mask" => Some(self.tag_mask),
+            "tag_label" => Some(self.tag_label),
+            "output" => Some(self.output),
+            "output_id" => Some(self.output_id),
+            "seat_id" => Some(self.seat_id),
+            "layout" => Some(self.layout),
+            "mode" => Some(self.mode),
+            "title" => Some(self.title),
+            "status" => Some(self.status),
+            "button" => Some(self.button),
+            _ => None,
+        }
+    }
+}
+
+/// 单遍替换已知 `{placeholder}` 占位符；未知 `{...}` 原样保留，且不对替换值二次展开。
+fn expand_placeholders(template: &str, ctx: &PlaceholderContext<'_>) -> String {
+    if !template.contains('{') {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some(value) = ctx.resolve(key) {
+                out.push_str(value);
+            } else {
+                out.push('{');
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('{');
+            out.push_str(after_open);
+            rest = "";
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 在可见 **Tag** 列表中按步长（`-1` 向前、`+1` 向后）轮询下一个目标 **Tag**。
+fn cycle_visible_tag(tags: &[TagSlot], focused_tags: TagMask, delta: isize) -> Option<TagNumber> {
+    if tags.is_empty() {
+        return None;
+    }
+    let current_idx = tags
+        .iter()
+        .position(|slot| focused_tags.contains(slot.number));
+    let len = tags.len();
+    let next_idx = match current_idx {
+        Some(idx) => {
+            let shifted = (idx as isize + delta).rem_euclid(len as isize);
+            shifted as usize
+        }
+        None if delta >= 0 => 0,
+        None => len - 1,
+    };
+    Some(tags[next_idx].number)
 }
 
 /// 在左区游标处按开关与非空条件分配文本区块（用于 `Layout` 与 `Mode`）。

@@ -5,6 +5,7 @@ pub mod config;
 pub mod engine;
 pub mod error;
 pub mod model;
+pub(crate) mod process;
 pub(crate) mod protocol;
 pub mod render;
 pub mod status_input;

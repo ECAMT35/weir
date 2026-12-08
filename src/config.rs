@@ -9,8 +9,9 @@ use serde::Deserialize;
 
 use crate::error::WeirError;
 use crate::model::{
-    BarConfig, BarMargin, BarPosition, Color, HexColorError, SectionsConfig, StatusEofPolicy,
-    StylePair, ThemeConfig,
+    ActionSpec, BarConfig, BarMargin, BarPosition, Color, ExecCommand, HexColorError,
+    PointerBinding, PointerConfig, SectionsConfig, StatusEofPolicy, StylePair, ThemeConfig,
+    ZoneBindings,
 };
 
 const CONFIG_DIR_NAME: &str = "weir";
@@ -118,6 +119,7 @@ struct RawBarConfig {
     status_eof: Option<RawStatusEofPolicy>,
     status_markup: Option<bool>,
     sections: Option<RawSectionsConfig>,
+    pointer: Option<RawPointerConfig>,
     theme: Option<RawThemeConfig>,
 }
 
@@ -170,6 +172,47 @@ struct RawSectionsConfig {
     mode: Option<bool>,
     title: Option<bool>,
     status: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPointerConfig {
+    tags: Option<RawZoneBindings>,
+    layout: Option<RawZoneBindings>,
+    mode: Option<RawZoneBindings>,
+    title: Option<RawZoneBindings>,
+    status: Option<RawZoneBindings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawZoneBindings {
+    left: Option<RawPointerBinding>,
+    middle: Option<RawPointerBinding>,
+    right: Option<RawPointerBinding>,
+    scroll_up: Option<RawPointerBinding>,
+    scroll_down: Option<RawPointerBinding>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawPointerBinding {
+    Keyword(String),
+    Table(RawPointerActionTable),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPointerActionTable {
+    river: Option<RawCommandInput>,
+    exec: Option<RawCommandInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawCommandInput {
+    String(String),
+    List(Vec<String>),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -309,11 +352,121 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
         };
     }
 
+    if let Some(pointer) = raw.pointer {
+        cfg.pointer = merge_pointer_config(cfg.pointer, pointer)?;
+    }
+
     if let Some(theme) = raw.theme {
         cfg.theme = merge_theme(cfg.theme, theme)?;
     }
 
     Ok(cfg)
+}
+
+fn merge_pointer_config(
+    mut base: PointerConfig,
+    raw: RawPointerConfig,
+) -> Result<PointerConfig, WeirError> {
+    if let Some(zone) = raw.tags {
+        base.tags = merge_zone_bindings("pointer.tags", zone)?;
+    }
+    if let Some(zone) = raw.layout {
+        base.layout = merge_zone_bindings("pointer.layout", zone)?;
+    }
+    if let Some(zone) = raw.mode {
+        base.mode = merge_zone_bindings("pointer.mode", zone)?;
+    }
+    if let Some(zone) = raw.title {
+        base.title = merge_zone_bindings("pointer.title", zone)?;
+    }
+    if let Some(zone) = raw.status {
+        base.status = merge_zone_bindings("pointer.status", zone)?;
+    }
+    Ok(base)
+}
+
+fn merge_zone_bindings(prefix: &str, raw: RawZoneBindings) -> Result<ZoneBindings, WeirError> {
+    Ok(ZoneBindings {
+        left: parse_optional_binding(&format!("{prefix}.left"), raw.left)?,
+        middle: parse_optional_binding(&format!("{prefix}.middle"), raw.middle)?,
+        right: parse_optional_binding(&format!("{prefix}.right"), raw.right)?,
+        scroll_up: parse_optional_binding(&format!("{prefix}.scroll_up"), raw.scroll_up)?,
+        scroll_down: parse_optional_binding(&format!("{prefix}.scroll_down"), raw.scroll_down)?,
+    })
+}
+
+fn parse_optional_binding(
+    field: &str,
+    raw: Option<RawPointerBinding>,
+) -> Result<PointerBinding, WeirError> {
+    let Some(binding) = raw else {
+        return Ok(PointerBinding::Default);
+    };
+    match binding {
+        RawPointerBinding::Keyword(keyword) => {
+            if keyword == "none" {
+                Ok(PointerBinding::Disabled)
+            } else {
+                Err(WeirError::ConfigValidation(format!(
+                    "{field} 字符串配置仅支持 \"none\"，实际为 \"{keyword}\""
+                )))
+            }
+        }
+        RawPointerBinding::Table(table) => match (table.river, table.exec) {
+            (Some(river), None) => Ok(PointerBinding::Custom(ActionSpec::River(
+                validate_river_args(field, river)?,
+            ))),
+            (None, Some(exec)) => Ok(PointerBinding::Custom(ActionSpec::Exec(
+                validate_exec_command(field, exec)?,
+            ))),
+            (Some(_), Some(_)) => Err(WeirError::ConfigValidation(format!(
+                "{field} 不能同时指定 river 与 exec"
+            ))),
+            (None, None) => Err(WeirError::ConfigValidation(format!(
+                "{field} 必须指定 river 或 exec 字段"
+            ))),
+        },
+    }
+}
+
+fn validate_river_args(field: &str, input: RawCommandInput) -> Result<Vec<String>, WeirError> {
+    let args = match input {
+        RawCommandInput::String(text) => text.split_whitespace().map(str::to_string).collect(),
+        RawCommandInput::List(items) => items,
+    };
+    validate_non_empty_args(field, "river", &args)?;
+    Ok(args)
+}
+
+fn validate_exec_command(field: &str, input: RawCommandInput) -> Result<ExecCommand, WeirError> {
+    match input {
+        RawCommandInput::String(cmd) => {
+            if cmd.trim().is_empty() {
+                return Err(WeirError::ConfigValidation(format!(
+                    "{field}.exec 命令字符串不能为空"
+                )));
+            }
+            Ok(ExecCommand::Shell(cmd))
+        }
+        RawCommandInput::List(items) => {
+            validate_non_empty_args(field, "exec", &items)?;
+            Ok(ExecCommand::Argv(items))
+        }
+    }
+}
+
+fn validate_non_empty_args(field: &str, kind: &str, args: &[String]) -> Result<(), WeirError> {
+    if args.is_empty() {
+        return Err(WeirError::ConfigValidation(format!(
+            "{field}.{kind} 参数列表不能为空"
+        )));
+    }
+    if args.first().is_some_and(|first| first.trim().is_empty()) {
+        return Err(WeirError::ConfigValidation(format!(
+            "{field}.{kind} 首项命令名不能为空字符串"
+        )));
+    }
+    Ok(())
 }
 
 /// 校验 **Output** 名称列表非空白字符串（供 TOML 配置解析与 CLI `--output` 共用）。

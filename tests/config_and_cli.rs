@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use weir::config::{load_config_with_env, parse_config_str, resolve_default_config_path_with};
 use weir::error::WeirError;
-use weir::model::{BarConfig, BarPosition, Color, StatusEofPolicy};
+use weir::model::{
+    ActionSpec, BarConfig, BarPosition, Color, ExecCommand, PointerBinding, StatusEofPolicy,
+};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -380,4 +382,132 @@ tag_unfocused = { fg = "#a9b1d6", bg = "#414868" }
     let parsed_csv = CliArgs::try_parse_from(["weir", "--output", "DP-1,HDMI-A-1"])
         .expect("comma-delimited --output flag should parse");
     assert_eq!(parsed_csv.output, vec!["DP-1", "HDMI-A-1"]);
+}
+
+#[test]
+fn parses_and_validates_pointer_bindings_for_all_zones() {
+    let defaults = BarConfig::default();
+    assert_eq!(defaults.pointer.tags.left, PointerBinding::Default);
+    assert_eq!(defaults.pointer.tags.right, PointerBinding::Default);
+    assert_eq!(defaults.pointer.tags.middle, PointerBinding::Default);
+    assert_eq!(defaults.pointer.tags.scroll_up, PointerBinding::Default);
+    assert_eq!(defaults.pointer.tags.scroll_down, PointerBinding::Default);
+    assert_eq!(defaults.pointer.status.left, PointerBinding::Default);
+
+    let toml = r##"
+[pointer.tags]
+left = { river = ["set-focused-tags", "{tag_mask}"] }
+middle = { exec = ["notify-send", "Tag {tag}"] }
+right = "none"
+scroll_up = { river = "focus-output previous" }
+
+[pointer.layout]
+left = { river = ["send-layout-cmd", "rivertile", "main-location next"] }
+scroll_up = { river = ["send-layout-cmd", "rivertile", "main-ratio +0.05"] }
+scroll_down = { river = ["send-layout-cmd", "rivertile", "main-ratio -0.05"] }
+
+[pointer.mode]
+left = { river = ["enter-mode", "normal"] }
+
+[pointer.title]
+middle = { river = ["close"] }
+
+[pointer.status]
+left = { exec = "pavucontrol" }
+right = { exec = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] }
+"##;
+
+    let cfg = parse_config_str(toml).expect("valid pointer config should parse");
+    assert_eq!(
+        cfg.pointer.tags.left,
+        PointerBinding::Custom(ActionSpec::River(vec![
+            "set-focused-tags".to_string(),
+            "{tag_mask}".to_string(),
+        ]))
+    );
+    assert_eq!(
+        cfg.pointer.tags.middle,
+        PointerBinding::Custom(ActionSpec::Exec(ExecCommand::Argv(vec![
+            "notify-send".to_string(),
+            "Tag {tag}".to_string(),
+        ])))
+    );
+    assert_eq!(cfg.pointer.tags.right, PointerBinding::Disabled);
+    assert_eq!(
+        cfg.pointer.tags.scroll_up,
+        PointerBinding::Custom(ActionSpec::River(vec![
+            "focus-output".to_string(),
+            "previous".to_string(),
+        ]))
+    );
+    assert_eq!(cfg.pointer.tags.scroll_down, PointerBinding::Default);
+
+    assert_eq!(
+        cfg.pointer.layout.left,
+        PointerBinding::Custom(ActionSpec::River(vec![
+            "send-layout-cmd".to_string(),
+            "rivertile".to_string(),
+            "main-location next".to_string(),
+        ]))
+    );
+    assert_eq!(
+        cfg.pointer.mode.left,
+        PointerBinding::Custom(ActionSpec::River(vec![
+            "enter-mode".to_string(),
+            "normal".to_string(),
+        ]))
+    );
+    assert_eq!(
+        cfg.pointer.title.middle,
+        PointerBinding::Custom(ActionSpec::River(vec!["close".to_string()]))
+    );
+    assert_eq!(
+        cfg.pointer.status.left,
+        PointerBinding::Custom(ActionSpec::Exec(ExecCommand::Shell(
+            "pavucontrol".to_string()
+        )))
+    );
+    assert_eq!(
+        cfg.pointer.status.right,
+        PointerBinding::Custom(ActionSpec::Exec(ExecCommand::Argv(vec![
+            "wpctl".to_string(),
+            "set-mute".to_string(),
+            "@DEFAULT_AUDIO_SINK@".to_string(),
+            "toggle".to_string(),
+        ])))
+    );
+
+    // 校验错误情况：未知字段、无效字符串关键字、空指令、同时设置 river 与 exec
+    assert!(matches!(
+        parse_config_str("[pointer.tags]\nunknown_btn = \"none\"\n"),
+        Err(WeirError::ConfigParse { .. })
+    ));
+    assert!(matches!(
+        parse_config_str("[pointer.unknown_zone]\nleft = \"none\"\n"),
+        Err(WeirError::ConfigParse { .. })
+    ));
+    assert!(matches!(
+        parse_config_str("[pointer.tags]\nleft = \"invalid\"\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("[pointer.tags]\nleft = {}\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("[pointer.tags]\nleft = { river = \"close\", exec = \"true\" }\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("[pointer.tags]\nleft = { river = [] }\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("[pointer.tags]\nleft = { exec = \"   \" }\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("[pointer.tags]\nleft = { exec = [\"\", \"arg\"] }\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
 }
