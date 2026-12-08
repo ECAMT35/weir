@@ -216,3 +216,173 @@ fn respects_explicit_bar_height_over_font_metrics() {
     };
     assert_eq!(renderer.bar_height(&config), 42);
 }
+
+#[test]
+fn renders_inline_markup_segments_with_fg_and_local_bg_blocks() {
+    use weir::engine::TextMeasurer;
+
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let height = renderer.bar_height(&config);
+    let width = 640u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.update_status_line("^fg(#00ff00)OK^d ^bg(#ff0000)^fg(#ffffff)ERR^d");
+
+    let frame = engine
+        .build_frame(output, width, height, &mut renderer)
+        .expect("frame should be built");
+    let status = frame.status.as_ref().expect("status should exist");
+    let pixels = renderer
+        .render_argb8888(&frame, &config)
+        .expect("render should succeed");
+
+    let bar_bg = argb_le_bytes(config.theme.bar_bg);
+    let local_bg = argb_le_bytes(Color::rgb(0xff, 0x00, 0x00));
+
+    let content_x = status.bounds.x as u32 + config.section_padding_x;
+    let ok_w = renderer.measure_text_width("OK", &config);
+    let space_w = renderer.measure_text_width(" ", &config);
+    let err_start_x = content_x + ok_w + space_w;
+    let err_w = renderer.measure_text_width("ERR", &config);
+
+    // 1. "OK" 区域没有局部背景，顶边像素（y = 0）保持 bar_bg，字形像素呈现绿色前景
+    let ok_top_idx = ((content_x + ok_w / 2) * 4) as usize;
+    assert_eq!(&pixels[ok_top_idx..ok_top_idx + 4], &bar_bg);
+
+    let mut saw_green_fg = false;
+    for py in 0..height {
+        for px in content_x..(content_x + ok_w) {
+            let idx = ((py * width + px) * 4) as usize;
+            let [b, g, r, _a] = [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ];
+            if g > r && g > b {
+                saw_green_fg = true;
+            }
+        }
+    }
+    assert!(
+        saw_green_fg,
+        "OK segment should rasterize green foreground pixels"
+    );
+
+    // 2. "ERR" 区域存在局部红色背景色块（y = 0 行应为纯红）与白色字形像素
+    let err_mid_x = err_start_x + err_w / 2;
+    let err_top_idx = (err_mid_x * 4) as usize;
+    assert_eq!(&pixels[err_top_idx..err_top_idx + 4], &local_bg);
+
+    let mut saw_white_fg_on_red_bg = false;
+    for py in 0..height {
+        for px in err_start_x..(err_start_x + err_w) {
+            let idx = ((py * width + px) * 4) as usize;
+            let [b, g, r, _a] = [
+                pixels[idx],
+                pixels[idx + 1],
+                pixels[idx + 2],
+                pixels[idx + 3],
+            ];
+            if r > 200 && g > 100 && b > 100 {
+                saw_white_fg_on_red_bg = true;
+            }
+        }
+    }
+    assert!(
+        saw_white_fg_on_red_bg,
+        "ERR segment should rasterize white glyphs on local red background"
+    );
+}
+
+#[test]
+fn disables_markup_rendering_when_status_markup_is_false() {
+    let config = BarConfig {
+        status_markup: false,
+        ..BarConfig::default()
+    };
+    let mut renderer = BarRenderer::new();
+    let height = renderer.bar_height(&config);
+    let width = 640u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.update_status_line("^bg(#ff0000)^fg(#00ff00)RAW^d");
+
+    let frame = engine
+        .build_frame(output, width, height, &mut renderer)
+        .expect("frame should be built");
+    let status = frame.status.as_ref().expect("status should exist");
+    let pixels = renderer
+        .render_argb8888(&frame, &config)
+        .expect("render should succeed");
+
+    // 关闭标记解析后不应出现局部纯红背景色块
+    let local_bg = argb_le_bytes(Color::rgb(0xff, 0x00, 0x00));
+    let mut found_pure_red_bg = false;
+    for px in (status.bounds.x as u32)..(status.bounds.x as u32 + status.bounds.width) {
+        let idx = (px * 4) as usize;
+        if pixels[idx..idx + 4] == local_bg {
+            found_pure_red_bg = true;
+        }
+    }
+    assert!(!found_pure_red_bg);
+}
+
+#[test]
+fn renders_translucent_local_bg_and_escaped_double_caret_pixels() {
+    use weir::engine::TextMeasurer;
+
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let height = renderer.bar_height(&config);
+    let width = 640u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.update_status_line("100^^% ^bg(#00ff0080)MEM^d");
+
+    let frame = engine
+        .build_frame(output, width, height, &mut renderer)
+        .expect("frame should be built");
+    let status = frame.status.as_ref().expect("status should exist");
+    let pixels = renderer
+        .render_argb8888(&frame, &config)
+        .expect("render should succeed");
+
+    let bar_bg = argb_le_bytes(config.theme.bar_bg);
+    let content_x = status.bounds.x as u32 + config.section_padding_x;
+    let first_w = renderer.measure_text_width("100^", &config);
+    let second_w = renderer.measure_text_width("% ", &config);
+    let mem_start_x = content_x + first_w + second_w;
+    let mem_w = renderer.measure_text_width("MEM", &config);
+
+    // "100^% " 区域无局部背景且有字形输出
+    assert!(rect_has_non_uniform_or_different_pixels(
+        &pixels,
+        width,
+        content_x,
+        0,
+        first_w + second_w,
+        height,
+        bar_bg,
+    ));
+
+    // 半透明 #00ff0080 与 bar_bg 混合：顶边像素 alpha 保持 255 且绿色通道显著提升
+    let mem_top_idx = ((mem_start_x + mem_w / 2) * 4) as usize;
+    let [b, g, r, a] = [
+        pixels[mem_top_idx],
+        pixels[mem_top_idx + 1],
+        pixels[mem_top_idx + 2],
+        pixels[mem_top_idx + 3],
+    ];
+    assert_eq!(a, 255);
+    assert!(g > config.theme.bar_bg.g);
+    assert!(r < config.theme.bar_bg.r);
+    assert!(b < config.theme.bar_bg.b);
+}

@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use crate::model::{
     BarConfig, BarFrame, CompositorEvent, LayoutSection, OutputId, Rect, StatusEofPolicy,
-    StatusSection, TagMask, TagNumber, TagSlot, TagVisualState,
+    StatusSection, StatusSegmentSlice, TagMask, TagNumber, TagSlot, TagVisualState,
 };
+use crate::status_markup::scan_status_segments;
 
 /// 文本宽度测量抽象（供纯逻辑引擎在不绑定真实渲染器时计算布局边界）。
 pub trait TextMeasurer {
@@ -185,9 +186,25 @@ impl BarEngine {
                 .as_deref()
                 .filter(|text| !text.is_empty())
                 .and_then(|text| {
-                    let text_width = layout_cursor
-                        .measurer
-                        .measure_text_width(text, &self.config);
+                    let mut segment_slices = Vec::new();
+                    let mut text_width = 0u32;
+                    scan_status_segments(
+                        text,
+                        self.config.theme.bar_fg,
+                        self.config.status_markup,
+                        |start, end, fg, bg| {
+                            let seg_text = &text[start..end];
+                            text_width = text_width.saturating_add(
+                                layout_cursor
+                                    .measurer
+                                    .measure_text_width(seg_text, &self.config),
+                            );
+                            segment_slices.push(StatusSegmentSlice { start, end, fg, bg });
+                        },
+                    );
+                    if segment_slices.is_empty() {
+                        return None;
+                    }
                     let desired_width =
                         text_width.saturating_add(self.config.section_padding_x.saturating_mul(2));
                     let max_status_width = width.saturating_sub(tags_right);
@@ -201,15 +218,16 @@ impl BarEngine {
                         let max_layout_w = status_x.saturating_sub(layout_x);
                         layout_sec.bounds.width = layout_sec.bounds.width.min(max_layout_w);
                     }
-                    Some(StatusSection {
-                        text: text.to_string(),
-                        bounds: Rect {
+                    Some(StatusSection::new(
+                        text.to_string(),
+                        Rect {
                             x: i32::try_from(status_x).unwrap_or(i32::MAX),
                             y: 0,
                             width: status_width,
                             height,
                         },
-                    })
+                        segment_slices,
+                    ))
                 })
         } else {
             None

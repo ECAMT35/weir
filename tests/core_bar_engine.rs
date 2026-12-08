@@ -2,7 +2,8 @@
 
 use weir::engine::{BarEngine, TextMeasurer};
 use weir::model::{
-    BarConfig, CompositorEvent, OutputId, StatusEofPolicy, TagMask, TagNumber, TagVisualState,
+    BarConfig, Color, CompositorEvent, OutputId, StatusEofPolicy, StatusSegment, TagMask,
+    TagNumber, TagVisualState,
 };
 
 struct FixedWidthMeasurer {
@@ -363,4 +364,116 @@ fn protects_tags_from_being_overlapped_by_status_line_on_narrow_bar() {
     if let Some(layout) = frame.layout {
         assert!(layout.bounds.x + layout.bounds.width as i32 <= status.bounds.x);
     }
+}
+
+#[test]
+fn parses_inline_markup_fg_bg_reset_and_measures_visible_width_only() {
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let output = OutputId(1);
+    let cfg = BarConfig::default();
+    let default_fg = cfg.theme.bar_fg;
+    let pad = cfg.section_padding_x;
+
+    let mut engine = BarEngine::new(cfg);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    let raw = "^fg(#ff0000)CPU^d ^bg(#11223380)^fg(#aabbccdd)42%^d";
+    assert!(engine.update_status_line(raw));
+
+    let frame = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    let status = frame.status.expect("status section should exist");
+    assert_eq!(status.text, raw);
+    assert_eq!(
+        status.segments(),
+        vec![
+            StatusSegment {
+                text: "CPU",
+                fg: Color::rgb(0xff, 0x00, 0x00),
+                bg: None,
+            },
+            StatusSegment {
+                text: " ",
+                fg: default_fg,
+                bg: None,
+            },
+            StatusSegment {
+                text: "42%",
+                fg: Color::rgba(0xaa, 0xbb, 0xcc, 0xdd),
+                bg: Some(Color::rgba(0x11, 0x22, 0x33, 0x80)),
+            },
+        ]
+    );
+
+    // 可见文本为 "CPU 42%"（7 个字符），不应计入标记语法字符宽度
+    assert_eq!(status.bounds.width, 7 * 8 + pad * 2);
+}
+
+#[test]
+fn escapes_double_caret_falls_back_on_malformed_or_ca_and_honors_markup_toggle() {
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let output = OutputId(1);
+    let mut cfg = BarConfig::default();
+    let default_fg = cfg.theme.bar_fg;
+
+    let mut engine = BarEngine::new(cfg.clone());
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+
+    // 1. 转义 ^^ 与混合样式，以及未知 ^ / ^ca(...) / 残缺色值回退
+    let raw = "^ca(1,rm -rf /)100^^% ^fg(#zzzzzz)bad ^fg(#123^fg(#00ff00)ok^d ^";
+    assert!(engine.update_status_line(raw));
+    let frame = engine
+        .build_frame(output, 1600, 26, &mut measurer)
+        .expect("frame should exist");
+    let status = frame.status.expect("status section should exist");
+    assert_eq!(
+        status.segments(),
+        vec![
+            StatusSegment {
+                text: "^ca(1,rm -rf /)100^",
+                fg: default_fg,
+                bg: None,
+            },
+            StatusSegment {
+                text: "% ^fg(#zzzzzz)bad ^fg(#123",
+                fg: default_fg,
+                bg: None,
+            },
+            StatusSegment {
+                text: "ok",
+                fg: Color::rgb(0x00, 0xff, 0x00),
+                bg: None,
+            },
+            StatusSegment {
+                text: " ^",
+                fg: default_fg,
+                bg: None,
+            },
+        ]
+    );
+
+    // 2. 仅包含样式指令而无可见文本时，不生成空占位 StatusSection
+    assert!(engine.update_status_line("^fg(#ff0000)^bg(#00ff00)^d"));
+    let empty_visible = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    assert!(empty_visible.status.is_none());
+
+    // 3. 关闭 status_markup 后，整行（含 ^^ 与 ^fg/^ca）原样作为单个默认样式 StatusSegment
+    cfg.status_markup = false;
+    engine.update_config(cfg);
+    let verbatim_raw = "^fg(#ff0000)CPU^d ^^ ^ca(1,cmd)click";
+    assert!(engine.update_status_line(verbatim_raw));
+    let raw_frame = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    let raw_status = raw_frame.status.expect("status section should exist");
+    assert_eq!(
+        raw_status.segments(),
+        vec![StatusSegment {
+            text: verbatim_raw,
+            fg: default_fg,
+            bg: None,
+        }]
+    );
 }

@@ -9,8 +9,8 @@ use serde::Deserialize;
 
 use crate::error::WeirError;
 use crate::model::{
-    BarConfig, BarMargin, BarPosition, Color, SectionsConfig, StatusEofPolicy, StylePair,
-    ThemeConfig,
+    BarConfig, BarMargin, BarPosition, Color, HexColorError, SectionsConfig, StatusEofPolicy,
+    StylePair, ThemeConfig,
 };
 
 const CONFIG_DIR_NAME: &str = "weir";
@@ -18,32 +18,17 @@ const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// 解析 `#rrggbb` 或 `#rrggbbaa` 十六进制颜色字符串。
 fn parse_hex_color(input: &str) -> Result<Color, WeirError> {
-    let hex = input
-        .strip_prefix('#')
-        .ok_or_else(|| WeirError::ConfigValidation(format!("颜色值 '{input}' 必须以 '#' 开头")))?;
-
-    let parse_byte = |slice: &str| -> Result<u8, WeirError> {
-        u8::from_str_radix(slice, 16).map_err(|_| {
-            WeirError::ConfigValidation(format!("颜色值 '{input}' 包含无效十六进制字符"))
-        })
-    };
-
-    match hex.len() {
-        6 => Ok(Color::rgb(
-            parse_byte(&hex[0..2])?,
-            parse_byte(&hex[2..4])?,
-            parse_byte(&hex[4..6])?,
-        )),
-        8 => Ok(Color::rgba(
-            parse_byte(&hex[0..2])?,
-            parse_byte(&hex[2..4])?,
-            parse_byte(&hex[4..6])?,
-            parse_byte(&hex[6..8])?,
-        )),
-        _ => Err(WeirError::ConfigValidation(format!(
+    Color::from_hex(input).map_err(|err| match err {
+        HexColorError::MissingHash => {
+            WeirError::ConfigValidation(format!("颜色值 '{input}' 必须以 '#' 开头"))
+        }
+        HexColorError::InvalidLength => WeirError::ConfigValidation(format!(
             "颜色值 '{input}' 长度无效，应为 #rrggbb 或 #rrggbbaa"
-        ))),
-    }
+        )),
+        HexColorError::InvalidHexDigit => {
+            WeirError::ConfigValidation(format!("颜色值 '{input}' 包含无效十六进制字符"))
+        }
+    })
 }
 
 /// 从 TOML 文本解析配置并与默认值合并校验。
@@ -128,6 +113,7 @@ struct RawBarConfig {
     hide_empty_tags: Option<bool>,
     fifo: Option<String>,
     status_eof: Option<RawStatusEofPolicy>,
+    status_markup: Option<bool>,
     sections: Option<RawSectionsConfig>,
     theme: Option<RawThemeConfig>,
 }
@@ -281,6 +267,9 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
 
     if let Some(status_eof) = raw.status_eof {
         cfg.status_eof = status_eof.into();
+    }
+    if let Some(status_markup) = raw.status_markup {
+        cfg.status_markup = status_markup;
     }
 
     if let Some(sections) = raw.sections {

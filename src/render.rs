@@ -7,7 +7,7 @@ use tiny_skia::{BlendMode, Color as SkiaColor, Paint, Pixmap, Rect as SkiaRect, 
 
 use crate::engine::TextMeasurer;
 use crate::error::WeirError;
-use crate::model::{BarConfig, BarFrame, Color, Rect, StylePair, TagVisualState};
+use crate::model::{BarConfig, BarFrame, Color, Rect, StatusSection, StylePair, TagVisualState};
 
 /// 基于 `cosmic-text` 与 `tiny-skia` 的纯 CPU 状态栏渲染器。
 pub struct BarRenderer {
@@ -86,7 +86,7 @@ impl BarRenderer {
 
         for slot in &frame.tags {
             let style = tag_style(slot.state, config);
-            fill_rect_source(&mut pixmap, slot.bounds, style.bg);
+            fill_rect(&mut pixmap, slot.bounds, style.bg, BlendMode::Source);
             self.draw_text(
                 &mut pixmap,
                 TextDrawRequest {
@@ -111,20 +111,14 @@ impl BarRenderer {
         }
 
         if let Some(status) = &frame.status {
-            self.draw_section_text(
-                &mut pixmap,
-                &status.text,
-                status.bounds,
-                config,
-                line_height,
-            );
+            self.draw_status_section(&mut pixmap, status, config, line_height);
         }
 
         copy_rgba_premultiplied_to_argb8888(pixmap.data(), &mut target[..expected]);
         Ok(())
     }
 
-    /// 在指定区块内按水平内边距左对齐绘制文本。
+    /// 在指定区块内按水平内边距左对齐绘制纯文本。
     fn draw_section_text(
         &mut self,
         pixmap: &mut Pixmap,
@@ -133,14 +127,7 @@ impl BarRenderer {
         config: &BarConfig,
         line_height: f32,
     ) {
-        let inset_bounds = Rect {
-            x: bounds.x + i32::try_from(config.section_padding_x).unwrap_or(0),
-            y: bounds.y,
-            width: bounds
-                .width
-                .saturating_sub(config.section_padding_x.saturating_mul(2)),
-            height: bounds.height,
-        };
+        let inset_bounds = inset_section_bounds(bounds, config.section_padding_x);
         self.draw_text(
             pixmap,
             TextDrawRequest {
@@ -152,6 +139,60 @@ impl BarRenderer {
                 align: TextAlign::Left,
             },
         );
+    }
+
+    /// 逐片段绘制 **StatusLine**（支持局部前景与局部背景色块，越界自动裁剪）。
+    fn draw_status_section(
+        &mut self,
+        pixmap: &mut Pixmap,
+        status: &StatusSection,
+        config: &BarConfig,
+        line_height: f32,
+    ) {
+        let inset = inset_section_bounds(status.bounds, config.section_padding_x);
+        if inset.width == 0 || inset.height == 0 {
+            return;
+        }
+
+        let y_offset = inset.y as f32 + ((inset.height as f32 - line_height) * 0.5).max(0.0);
+        let inset_right = inset
+            .x
+            .saturating_add(i32::try_from(inset.width).unwrap_or(i32::MAX));
+        let mut cursor_x = inset.x;
+
+        for segment in status.segments() {
+            if cursor_x >= inset_right {
+                break;
+            }
+            let buffer = self.shape_single_line(segment.text, config, line_height, None);
+            let seg_w = buffer_max_line_width(&buffer);
+            let avail_w = u32::try_from(inset_right - cursor_x).unwrap_or(0);
+            let bg_w = seg_w.min(avail_w);
+            if let Some(bg_color) = segment.bg
+                && bg_w > 0
+            {
+                fill_rect(
+                    pixmap,
+                    Rect {
+                        x: cursor_x,
+                        y: inset.y,
+                        width: bg_w,
+                        height: inset.height,
+                    },
+                    bg_color,
+                    BlendMode::SourceOver,
+                );
+            }
+            self.draw_buffer_glyphs(
+                pixmap,
+                &buffer,
+                inset,
+                |_line_w| cursor_x as f32,
+                y_offset,
+                segment.fg,
+            );
+            cursor_x = cursor_x.saturating_add(i32::try_from(seg_w).unwrap_or(i32::MAX));
+        }
     }
 
     /// 共享单行文本整形辅助函数。
@@ -229,14 +270,33 @@ impl BarRenderer {
         let y_offset =
             req.bounds.y as f32 + ((req.bounds.height as f32 - req.line_height) * 0.5).max(0.0);
 
-        for run in buffer.layout_runs() {
-            let x_offset = match req.align {
+        self.draw_buffer_glyphs(
+            pixmap,
+            &buffer,
+            req.bounds,
+            |line_w| match req.align {
                 TextAlign::Left => req.bounds.x as f32,
                 TextAlign::Center => {
-                    req.bounds.x as f32 + ((req.bounds.width as f32 - run.line_w) * 0.5).max(0.0)
+                    req.bounds.x as f32 + ((req.bounds.width as f32 - line_w) * 0.5).max(0.0)
                 }
-            };
+            },
+            y_offset,
+            req.fg,
+        );
+    }
 
+    /// 将已整形 `Buffer` 的字形光栅化并裁剪合成到 `Pixmap`。
+    fn draw_buffer_glyphs(
+        &mut self,
+        pixmap: &mut Pixmap,
+        buffer: &Buffer,
+        clip_bounds: Rect,
+        mut x_for_line: impl FnMut(f32) -> f32,
+        y_offset: f32,
+        fg: Color,
+    ) {
+        for run in buffer.layout_runs() {
+            let x_offset = x_for_line(run.line_w);
             for glyph in run.glyphs {
                 let physical = glyph.physical((x_offset, y_offset + run.line_y), 1.0);
                 let Some(image) = self
@@ -246,7 +306,7 @@ impl BarRenderer {
                     continue;
                 };
 
-                blend_swash_image(pixmap, req.bounds, physical.x, physical.y, image, req.fg);
+                blend_swash_image(pixmap, clip_bounds, physical.x, physical.y, image, fg);
             }
         }
     }
@@ -259,12 +319,26 @@ impl TextMeasurer for BarRenderer {
         }
         let line_height = self.primary_line_height(config);
         let buffer = self.shape_single_line(text, config, line_height, None);
+        buffer_max_line_width(&buffer)
+    }
+}
 
-        let max_w = buffer
-            .layout_runs()
-            .map(|run| run.line_w)
-            .fold(0.0_f32, f32::max);
-        max_w.ceil().max(0.0) as u32
+fn buffer_max_line_width(buffer: &Buffer) -> u32 {
+    let max_w = buffer
+        .layout_runs()
+        .map(|run| run.line_w)
+        .fold(0.0_f32, f32::max);
+    max_w.ceil().max(0.0) as u32
+}
+
+fn inset_section_bounds(bounds: Rect, padding_x: u32) -> Rect {
+    Rect {
+        x: bounds
+            .x
+            .saturating_add(i32::try_from(padding_x).unwrap_or(0)),
+        y: bounds.y,
+        width: bounds.width.saturating_sub(padding_x.saturating_mul(2)),
+        height: bounds.height,
     }
 }
 
@@ -312,8 +386,8 @@ fn to_skia_color(color: Color) -> SkiaColor {
     SkiaColor::from_rgba8(color.r, color.g, color.b, color.a)
 }
 
-/// 以 `Source` 混合模式填充区块背景，使半透明配色直接替换底色而不发生双重叠加。
-fn fill_rect_source(pixmap: &mut Pixmap, rect: Rect, color: Color) {
+/// 按指定混合模式填充矩形区域（`Source` 用于 **Tag** 整块替换，`SourceOver` 用于状态片段局部背景）。
+fn fill_rect(pixmap: &mut Pixmap, rect: Rect, color: Color, blend_mode: BlendMode) {
     if rect.width == 0 || rect.height == 0 {
         return;
     }
@@ -326,7 +400,7 @@ fn fill_rect_source(pixmap: &mut Pixmap, rect: Rect, color: Color) {
         return;
     };
     let mut paint = Paint {
-        blend_mode: BlendMode::Source,
+        blend_mode,
         anti_alias: false,
         ..Paint::default()
     };

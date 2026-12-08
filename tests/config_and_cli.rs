@@ -289,3 +289,22 @@ status_eof = "retain"
         Some(std::path::Path::new("/run/user/1000/weir.fifo"))
     );
 }
+
+#[test]
+fn parses_status_markup_toggle_with_default_enabled() {
+    let defaults = BarConfig::default();
+    assert!(defaults.status_markup);
+
+    let disabled =
+        parse_config_str("status_markup = false\n").expect("status_markup = false should parse");
+    assert!(!disabled.status_markup);
+
+    let enabled =
+        parse_config_str("status_markup = true\n").expect("status_markup = true should parse");
+    assert!(enabled.status_markup);
+
+    assert!(matches!(
+        parse_config_str("status_markup = \"yes\"\n"),
+        Err(WeirError::ConfigParse { .. })
+    ));
+}

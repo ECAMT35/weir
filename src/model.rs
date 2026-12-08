@@ -85,6 +85,17 @@ pub struct Color {
     pub a: u8,
 }
 
+/// 十六进制颜色字符串解析错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HexColorError {
+    /// 缺少 `#` 前缀。
+    MissingHash,
+    /// 字符长度不是 `#rrggbb` 或 `#rrggbbaa`。
+    InvalidLength,
+    /// 包含非 ASCII 十六进制数字字符。
+    InvalidHexDigit,
+}
+
 impl Color {
     /// 构造不透明 RGB 颜色。
     #[must_use]
@@ -97,6 +108,40 @@ impl Color {
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
+
+    /// 解析 `#rrggbb` 或 `#rrggbbaa` 十六进制颜色字符串（零堆分配）。
+    pub(crate) fn from_hex(input: &str) -> Result<Self, HexColorError> {
+        let hex = input.strip_prefix('#').ok_or(HexColorError::MissingHash)?;
+        let bytes = hex.as_bytes();
+        if bytes.len() != 6 && bytes.len() != 8 {
+            return Err(HexColorError::InvalidLength);
+        }
+        if !bytes.iter().all(u8::is_ascii_hexdigit) {
+            return Err(HexColorError::InvalidHexDigit);
+        }
+        let r = decode_hex_pair(bytes[0], bytes[1]);
+        let g = decode_hex_pair(bytes[2], bytes[3]);
+        let b = decode_hex_pair(bytes[4], bytes[5]);
+        let a = if bytes.len() == 8 {
+            decode_hex_pair(bytes[6], bytes[7])
+        } else {
+            255
+        };
+        Ok(Self { r, g, b, a })
+    }
+}
+
+const fn decode_hex_nibble(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => 0,
+    }
+}
+
+const fn decode_hex_pair(hi: u8, lo: u8) -> u8 {
+    (decode_hex_nibble(hi) << 4) | decode_hex_nibble(lo)
 }
 
 /// 逻辑像素坐标矩形。
@@ -250,6 +295,8 @@ pub struct BarConfig {
     pub fifo: Option<PathBuf>,
     /// `stdin` 到达 EOF 或 FIFO 写端关闭后对 **StatusLine** 的处理策略。
     pub status_eof: StatusEofPolicy,
+    /// 是否解析 **StatusLine** 中的轻量内联样式标记（关闭时按纯文本原样渲染）。
+    pub status_markup: bool,
     /// 各区块显隐开关。
     pub sections: SectionsConfig,
     /// 主题配色。
@@ -271,6 +318,7 @@ impl Default for BarConfig {
             hide_empty_tags: false,
             fifo: None,
             status_eof: StatusEofPolicy::Clear,
+            status_markup: true,
             sections: SectionsConfig::default(),
             theme: ThemeConfig::default(),
         }
@@ -342,6 +390,26 @@ pub struct LayoutSection {
     pub bounds: Rect,
 }
 
+/// **StatusLine** 经内联标记切分后具有相同前景与背景样式的连续文本片段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusSegment<'a> {
+    /// 片段展示文本切片（直接借用自原始 **StatusLine**，零额外字符串分配）。
+    pub text: &'a str,
+    /// 前景文字颜色。
+    pub fg: Color,
+    /// 可选局部背景填充色；`None` 表示沿用全局 **Bar** 背景色。
+    pub bg: Option<Color>,
+}
+
+/// `StatusSection` 内部记录各 **StatusSegment** 在 `text` 中的字节区间与样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatusSegmentSlice {
+    pub start: usize,
+    pub end: usize,
+    pub fg: Color,
+    pub bg: Option<Color>,
+}
+
 /// 布局帧中的右侧 **StatusLine** 展示区块。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusSection {
@@ -349,6 +417,32 @@ pub struct StatusSection {
     pub text: String,
     /// 逻辑像素边界矩形（右对齐停靠）。
     pub bounds: Rect,
+    /// 按展示顺序记录的片段字节区间与样式。
+    segment_slices: Vec<StatusSegmentSlice>,
+}
+
+impl StatusSection {
+    /// 构造包含切片索引信息的 **StatusLine** 布局区块。
+    pub(crate) fn new(text: String, bounds: Rect, segment_slices: Vec<StatusSegmentSlice>) -> Self {
+        Self {
+            text,
+            bounds,
+            segment_slices,
+        }
+    }
+
+    /// 返回按从左到右展示顺序切分出的 **StatusSegment** 切片列表（零额外字符串分配）。
+    #[must_use]
+    pub fn segments(&self) -> Vec<StatusSegment<'_>> {
+        self.segment_slices
+            .iter()
+            .map(|slice| StatusSegment {
+                text: &self.text[slice.start..slice.end],
+                fg: slice.fg,
+                bg: slice.bg,
+            })
+            .collect()
+    }
 }
 
 /// 单个 **Bar** 的不可变布局帧输出。
