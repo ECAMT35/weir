@@ -16,7 +16,7 @@ const CONFIG_DIR_NAME: &str = "weir";
 const CONFIG_FILE_NAME: &str = "config.toml";
 
 /// 解析 `#rrggbb` 或 `#rrggbbaa` 十六进制颜色字符串。
-pub fn parse_hex_color(input: &str) -> Result<Color, WeirError> {
+fn parse_hex_color(input: &str) -> Result<Color, WeirError> {
     let hex = input
         .strip_prefix('#')
         .ok_or_else(|| WeirError::ConfigValidation(format!("颜色值 '{input}' 必须以 '#' 开头")))?;
@@ -57,15 +57,6 @@ fn parse_config_str_with_path(toml_str: &str, path: Option<&Path>) -> Result<Bar
     })?;
 
     merge_and_validate(raw)
-}
-
-/// 根据标准 XDG 环境变量解析默认配置文件路径（`$XDG_CONFIG_HOME/weir/config.toml`）。
-#[must_use]
-pub fn default_config_path() -> Option<PathBuf> {
-    resolve_default_config_path_with(
-        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
-        std::env::var_os("HOME").as_deref(),
-    )
 }
 
 /// 使用显式传入的环境变量解析默认配置文件路径（便于无副作用单元测试）。

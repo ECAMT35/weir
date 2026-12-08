@@ -164,10 +164,10 @@ impl Default for ThemeConfig {
 /// **Bar** 在 **Output** 上的停靠位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BarPosition {
-    /// 停靠在屏幕顶部（默认）。
+    /// 停靠在 **Output** 顶部（默认）。
     #[default]
     Top,
-    /// 停靠在屏幕底部。
+    /// 停靠在 **Output** 底部。
     Bottom,
 }
 

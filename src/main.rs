@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     init_tracing(args.verbose);
 
     if args.check_config {
-        let cfg = weir::check_config(args.config.as_deref())?;
+        let cfg = weir::config::load_config(args.config.as_deref())?;
         info!(
             position = ?cfg.position,
             tag_count = cfg.tag_labels.len(),

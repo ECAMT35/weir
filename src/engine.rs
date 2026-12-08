@@ -87,7 +87,12 @@ impl BarEngine {
         measurer: &mut dyn TextMeasurer,
     ) -> Option<BarFrame> {
         let state = self.outputs.get(&output_id)?;
-        let mut cursor_x = 0u32;
+        let mut layout_cursor = FrameLayoutCursor {
+            cursor_x: 0,
+            total_width: width,
+            height,
+            measurer,
+        };
         let mut tags = Vec::new();
 
         if self.config.sections.tags {
@@ -99,13 +104,11 @@ impl BarEngine {
                 if self.config.hide_empty_tags && visual_state == TagVisualState::Empty {
                     continue;
                 }
-                tags.push(self.build_tag_slot(
+                tags.push(layout_cursor.build_tag_slot(
+                    &self.config,
                     number,
                     label.clone(),
                     visual_state,
-                    &mut cursor_x,
-                    (width, height),
-                    measurer,
                 ));
             }
 
@@ -118,13 +121,11 @@ impl BarEngine {
                 if visual_state == TagVisualState::Empty {
                     continue;
                 }
-                tags.push(self.build_tag_slot(
+                tags.push(layout_cursor.build_tag_slot(
+                    &self.config,
                     number,
                     raw_num.to_string(),
                     visual_state,
-                    &mut cursor_x,
-                    (width, height),
-                    measurer,
                 ));
             }
         }
@@ -134,19 +135,13 @@ impl BarEngine {
                 .layout_name
                 .as_deref()
                 .filter(|name| !name.is_empty())
-                .map(|name| {
-                    let text_width = measurer.measure_text_width(name, &self.config);
-                    let bounds = allocate_section_bounds(
-                        &mut cursor_x,
-                        width,
-                        height,
-                        text_width,
+                .map(|name| LayoutSection {
+                    text: name.to_string(),
+                    bounds: layout_cursor.allocate_text_section(
+                        &self.config,
+                        name,
                         self.config.section_padding_x,
-                    );
-                    LayoutSection {
-                        text: name.to_string(),
-                        bounds,
-                    }
+                    ),
                 })
         } else {
             None
@@ -160,31 +155,41 @@ impl BarEngine {
             layout,
         })
     }
+}
 
+struct FrameLayoutCursor<'a> {
+    cursor_x: u32,
+    total_width: u32,
+    height: u32,
+    measurer: &'a mut dyn TextMeasurer,
+}
+
+impl FrameLayoutCursor<'_> {
     fn build_tag_slot(
-        &self,
+        &mut self,
+        config: &BarConfig,
         number: TagNumber,
         label: String,
         state: TagVisualState,
-        cursor_x: &mut u32,
-        bar_size: (u32, u32),
-        measurer: &mut dyn TextMeasurer,
     ) -> TagSlot {
-        let (total_width, height) = bar_size;
-        let text_width = measurer.measure_text_width(&label, &self.config);
-        let bounds = allocate_section_bounds(
-            cursor_x,
-            total_width,
-            height,
-            text_width,
-            self.config.tag_padding_x,
-        );
+        let bounds = self.allocate_text_section(config, &label, config.tag_padding_x);
         TagSlot {
             number,
             label,
             state,
             bounds,
         }
+    }
+
+    fn allocate_text_section(&mut self, config: &BarConfig, text: &str, padding_x: u32) -> Rect {
+        let text_width = self.measurer.measure_text_width(text, config);
+        allocate_section_bounds(
+            &mut self.cursor_x,
+            self.total_width,
+            self.height,
+            text_width,
+            padding_x,
+        )
     }
 }
 
