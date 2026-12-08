@@ -101,30 +101,57 @@ impl BarRenderer {
         }
 
         if let Some(layout) = &frame.layout {
-            let inset_bounds = Rect {
-                x: layout.bounds.x + i32::try_from(config.section_padding_x).unwrap_or(0),
-                y: layout.bounds.y,
-                width: layout
-                    .bounds
-                    .width
-                    .saturating_sub(config.section_padding_x.saturating_mul(2)),
-                height: layout.bounds.height,
-            };
-            self.draw_text(
+            self.draw_section_text(
                 &mut pixmap,
-                TextDrawRequest {
-                    text: &layout.text,
-                    bounds: inset_bounds,
-                    fg: config.theme.bar_fg,
-                    config,
-                    line_height,
-                    align: TextAlign::Left,
-                },
+                &layout.text,
+                layout.bounds,
+                config,
+                line_height,
+            );
+        }
+
+        if let Some(status) = &frame.status {
+            self.draw_section_text(
+                &mut pixmap,
+                &status.text,
+                status.bounds,
+                config,
+                line_height,
             );
         }
 
         copy_rgba_premultiplied_to_argb8888(pixmap.data(), &mut target[..expected]);
         Ok(())
+    }
+
+    /// 在指定区块内按水平内边距左对齐绘制文本。
+    fn draw_section_text(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        bounds: Rect,
+        config: &BarConfig,
+        line_height: f32,
+    ) {
+        let inset_bounds = Rect {
+            x: bounds.x + i32::try_from(config.section_padding_x).unwrap_or(0),
+            y: bounds.y,
+            width: bounds
+                .width
+                .saturating_sub(config.section_padding_x.saturating_mul(2)),
+            height: bounds.height,
+        };
+        self.draw_text(
+            pixmap,
+            TextDrawRequest {
+                text,
+                bounds: inset_bounds,
+                fg: config.theme.bar_fg,
+                config,
+                line_height,
+                align: TextAlign::Left,
+            },
+        );
     }
 
     /// 共享单行文本整形辅助函数。

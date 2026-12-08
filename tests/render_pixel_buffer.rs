@@ -144,6 +144,39 @@ fn renders_non_empty_argb8888_pixel_buffer_with_tags_and_layout() {
 }
 
 #[test]
+fn renders_right_aligned_status_line_pixels() {
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let height = renderer.bar_height(&config);
+    let width = 640u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.update_status_line("CPU 24% | 12:34");
+
+    let frame = engine
+        .build_frame(output, width, height, &mut renderer)
+        .expect("frame should be built");
+    let status = frame.status.as_ref().expect("status section should exist");
+    assert_eq!(status.bounds.x + status.bounds.width as i32, width as i32);
+
+    let pixels = renderer
+        .render_argb8888(&frame, &config)
+        .expect("render should succeed");
+    let bar_bg = argb_le_bytes(config.theme.bar_bg);
+    assert!(rect_has_non_uniform_or_different_pixels(
+        &pixels,
+        width,
+        status.bounds.x as u32,
+        status.bounds.y as u32,
+        status.bounds.width,
+        status.bounds.height,
+        bar_bg,
+    ));
+}
+
+#[test]
 fn rejects_invalid_surface_size_and_undersized_target_buffer() {
     let config = BarConfig::default();
     let mut renderer = BarRenderer::new();

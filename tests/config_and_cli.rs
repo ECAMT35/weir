@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use weir::config::{load_config_with_env, parse_config_str, resolve_default_config_path_with};
 use weir::error::WeirError;
-use weir::model::{BarConfig, BarPosition, Color};
+use weir::model::{BarConfig, BarPosition, Color, StatusEofPolicy};
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -248,4 +248,44 @@ fn parses_cli_flags_and_runs_check_config_without_wayland() {
     assert!(!err_out.stderr.is_empty());
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn parses_and_validates_fifo_and_status_eof_config_and_cli_flag() {
+    use clap::Parser;
+    use weir::cli::CliArgs;
+
+    let defaults = BarConfig::default();
+    assert_eq!(defaults.fifo, None);
+    assert_eq!(defaults.status_eof, StatusEofPolicy::Clear);
+
+    let toml = r#"
+fifo = "/tmp/weir-status.fifo"
+status_eof = "retain"
+"#;
+    let cfg = parse_config_str(toml).expect("valid fifo and status_eof should parse");
+    assert_eq!(
+        cfg.fifo.as_deref(),
+        Some(std::path::Path::new("/tmp/weir-status.fifo"))
+    );
+    assert_eq!(cfg.status_eof, StatusEofPolicy::Retain);
+
+    let clear_cfg = parse_config_str("status_eof = \"clear\"\n").expect("clear should parse");
+    assert_eq!(clear_cfg.status_eof, StatusEofPolicy::Clear);
+
+    assert!(matches!(
+        parse_config_str("fifo = \"  \"\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("status_eof = \"ignore\"\n"),
+        Err(WeirError::ConfigParse { .. })
+    ));
+
+    let parsed = CliArgs::try_parse_from(["weir", "--fifo", "/run/user/1000/weir.fifo"])
+        .expect("--fifo flag should parse");
+    assert_eq!(
+        parsed.fifo.as_deref(),
+        Some(std::path::Path::new("/run/user/1000/weir.fifo"))
+    );
 }

@@ -1189,6 +1189,7 @@ dependencies = [
  "calloop",
  "clap",
  "cosmic-text",
+ "rustix",
  "serde",
  "smithay-client-toolkit",
  "thiserror",

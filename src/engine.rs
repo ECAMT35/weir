@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use crate::model::{
-    BarConfig, BarFrame, CompositorEvent, LayoutSection, OutputId, Rect, TagMask, TagNumber,
-    TagSlot, TagVisualState,
+    BarConfig, BarFrame, CompositorEvent, LayoutSection, OutputId, Rect, StatusEofPolicy,
+    StatusSection, TagMask, TagNumber, TagSlot, TagVisualState,
 };
 
 /// 文本宽度测量抽象（供纯逻辑引擎在不绑定真实渲染器时计算布局边界）。
@@ -27,6 +27,7 @@ struct OutputState {
 pub struct BarEngine {
     config: BarConfig,
     outputs: HashMap<OutputId, OutputState>,
+    status_line: Option<String>,
 }
 
 impl BarEngine {
@@ -36,6 +37,7 @@ impl BarEngine {
         Self {
             config,
             outputs: HashMap::new(),
+            status_line: None,
         }
     }
 
@@ -48,6 +50,35 @@ impl BarEngine {
     /// 替换当前生效配置（用于运行时热重载）。
     pub fn update_config(&mut self, config: BarConfig) {
         self.config = config;
+    }
+
+    /// 返回当前最新的 **StatusLine** 快照（空值返回 `None`）。
+    #[must_use]
+    pub fn status_line(&self) -> Option<&str> {
+        self.status_line.as_deref()
+    }
+
+    /// 更新 **StatusLine** 快照；仅当显示可见内容实际发生变化时返回 `true` 以触发重绘。
+    pub fn update_status_line(&mut self, line: &str) -> bool {
+        let next = (!line.is_empty()).then(|| line.to_string());
+        if self.status_line == next {
+            return false;
+        }
+        self.status_line = next;
+        self.config.sections.status
+    }
+
+    /// 处理输入流 EOF（或 FIFO 写端关闭），按配置的 `status_eof` 策略决定清空或保留快照。
+    ///
+    /// 返回是否需要触发重绘。
+    pub fn handle_status_eof(&mut self) -> bool {
+        match self.config.status_eof {
+            StatusEofPolicy::Clear => {
+                let had_status = self.status_line.take().is_some();
+                had_status && self.config.sections.status
+            }
+            StatusEofPolicy::Retain => false,
+        }
     }
 
     /// 归约一条来自合成器的状态事件。
@@ -130,7 +161,9 @@ impl BarEngine {
             }
         }
 
-        let layout = if self.config.sections.layout {
+        let tags_right = layout_cursor.cursor_x;
+
+        let mut layout = if self.config.sections.layout {
             state
                 .layout_name
                 .as_deref()
@@ -147,12 +180,48 @@ impl BarEngine {
             None
         };
 
+        let status = if self.config.sections.status {
+            self.status_line
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .and_then(|text| {
+                    let text_width = layout_cursor
+                        .measurer
+                        .measure_text_width(text, &self.config);
+                    let desired_width =
+                        text_width.saturating_add(self.config.section_padding_x.saturating_mul(2));
+                    let max_status_width = width.saturating_sub(tags_right);
+                    let status_width = desired_width.min(max_status_width);
+                    if status_width == 0 {
+                        return None;
+                    }
+                    let status_x = width.saturating_sub(status_width);
+                    if let Some(layout_sec) = layout.as_mut() {
+                        let layout_x = u32::try_from(layout_sec.bounds.x).unwrap_or(0);
+                        let max_layout_w = status_x.saturating_sub(layout_x);
+                        layout_sec.bounds.width = layout_sec.bounds.width.min(max_layout_w);
+                    }
+                    Some(StatusSection {
+                        text: text.to_string(),
+                        bounds: Rect {
+                            x: i32::try_from(status_x).unwrap_or(i32::MAX),
+                            y: 0,
+                            width: status_width,
+                            height,
+                        },
+                    })
+                })
+        } else {
+            None
+        };
+
         Some(BarFrame {
             output_id,
             width,
             height,
             tags,
             layout,
+            status,
         })
     }
 }

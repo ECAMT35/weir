@@ -48,6 +48,15 @@ pub enum WeirError {
     #[error("配置校验失败: {0}")]
     ConfigValidation(String),
 
+    /// **StatusLine** 输入流（`stdin` 或 FIFO）初始化、打开或读取失败。
+    #[error("StatusLine 输入流错误{}: {message}", format_optional_path(.path.as_deref()))]
+    StatusInput {
+        /// 可选 FIFO 路径（`stdin` 模式为 `None`）。
+        path: Option<PathBuf>,
+        /// 错误描述。
+        message: String,
+    },
+
     /// Wayland 连接、协议绑定或事件循环初始化失败。
     #[error("Wayland 运行时错误: {0}")]
     Wayland(String),

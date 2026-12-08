@@ -23,6 +23,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
+use crate::RunOptions;
 use crate::config;
 use crate::engine::BarEngine;
 use crate::error::WeirError;
@@ -30,10 +31,30 @@ use crate::model::{BarConfig, BarFrame, BarPosition, CompositorEvent, OutputId, 
 use crate::protocol::river_status::zriver_output_status_v1::{self, ZriverOutputStatusV1};
 use crate::protocol::river_status::zriver_status_manager_v1::{self, ZriverStatusManagerV1};
 use crate::render::BarRenderer;
+use crate::status_input::{self, StatusInputController, StatusInputTarget};
+
+/// 解析最终生效的 FIFO 路径（CLI `--fifo` 优先于配置文件中的 `fifo`）。
+fn resolve_effective_fifo<'a>(
+    cli_fifo: Option<&'a Path>,
+    config_fifo: Option<&'a Path>,
+) -> Result<Option<&'a Path>, WeirError> {
+    if let Some(path) = cli_fifo {
+        if path.to_string_lossy().trim().is_empty() {
+            return Err(WeirError::ConfigValidation(
+                "--fifo 路径不能为空字符串".to_string(),
+            ));
+        }
+        return Ok(Some(path));
+    }
+    Ok(config_fifo)
+}
 
 /// 启动 `Weir` Wayland 状态栏主循环。
-pub(crate) fn run_with_config_path(config_path: Option<PathBuf>) -> Result<(), WeirError> {
-    let config = config::load_config(config_path.as_deref())?;
+pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
+    let config = config::load_config(options.config.as_deref())?;
+    let initial_fifo = resolve_effective_fifo(options.fifo.as_deref(), config.fifo.as_deref())?
+        .map(Path::to_path_buf);
+
     let conn = Connection::connect_to_env()
         .map_err(|err| WeirError::Wayland(format!("连接 Wayland 显示服务器失败: {err}")))?;
 
@@ -83,14 +104,18 @@ pub(crate) fn run_with_config_path(config_path: Option<PathBuf>) -> Result<(), W
         layer_shell,
         shm,
         river_status_manager,
-        config_path,
+        config_path: options.config,
+        cli_fifo: options.fifo,
         engine: BarEngine::new(config),
         renderer: BarRenderer::new(),
+        status_input: StatusInputController::new(event_loop.handle()),
         active_bar: None,
         exit: false,
     };
 
-    info!("Weir 已初始化 Wayland 连接与 calloop 事件循环");
+    status_input::attach_status_input(&mut app, initial_fifo.as_deref())?;
+
+    info!("Weir 已初始化 Wayland 连接、StatusLine 输入源与 calloop 事件循环");
 
     event_loop
         .run(None, &mut app, |app| {
@@ -199,10 +224,34 @@ struct WeirApp {
     shm: Shm,
     river_status_manager: ZriverStatusManagerV1,
     config_path: Option<PathBuf>,
+    cli_fifo: Option<PathBuf>,
     engine: BarEngine,
     renderer: BarRenderer,
+    status_input: StatusInputController<Self>,
     active_bar: Option<ActiveBar>,
     exit: bool,
+}
+
+impl StatusInputTarget for WeirApp {
+    fn status_input_controller(&mut self) -> &mut StatusInputController<Self> {
+        &mut self.status_input
+    }
+
+    fn on_status_line(&mut self, line: &str) {
+        if self.engine.update_status_line(line)
+            && let Some(bar) = self.active_bar.as_mut()
+        {
+            bar.dirty = true;
+        }
+    }
+
+    fn on_status_eof(&mut self) {
+        if self.engine.handle_status_eof()
+            && let Some(bar) = self.active_bar.as_mut()
+        {
+            bar.dirty = true;
+        }
+    }
 }
 
 impl WeirApp {
@@ -275,6 +324,15 @@ impl WeirApp {
         if let Err(err) = reload_engine_config(&mut self.engine, self.config_path.as_deref()) {
             error!("SIGHUP 重载配置失败，保留旧配置继续运行: {err}");
             return;
+        }
+
+        if self.cli_fifo.is_none() {
+            let desired_fifo = self.engine.config().fifo.clone();
+            if self.status_input.current_fifo_path() != desired_fifo.as_deref()
+                && let Err(err) = status_input::attach_status_input(self, desired_fifo.as_deref())
+            {
+                error!("SIGHUP 重载后切换 StatusLine 输入源失败: {err}");
+            }
         }
 
         let new_height = self.renderer.bar_height(self.engine.config()).max(1);

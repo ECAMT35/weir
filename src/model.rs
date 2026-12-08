@@ -1,5 +1,7 @@
 //! `Weir` 核心领域模型与默认配置定义。
 
+use std::path::PathBuf;
+
 /// `river-classic` 管理的 **Output** 唯一标识（对应 Wayland global name）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OutputId(pub u32);
@@ -211,6 +213,16 @@ impl Default for SectionsConfig {
     }
 }
 
+/// `stdin` 到达 EOF 或 FIFO 写端关闭后对 **StatusLine** 的处理策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusEofPolicy {
+    /// 清空当前 **StatusLine** 快照（默认）。
+    #[default]
+    Clear,
+    /// 保留最后一条有效的 **StatusLine** 快照。
+    Retain,
+}
+
 /// `Weir` 运行时配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarConfig {
@@ -234,6 +246,10 @@ pub struct BarConfig {
     pub tag_labels: Vec<String>,
     /// 是否隐藏空闲的默认 **Tag**。
     pub hide_empty_tags: bool,
+    /// 可选的命名管道（FIFO）输入路径（`None` 时从 `stdin` 读取 **StatusLine**）。
+    pub fifo: Option<PathBuf>,
+    /// `stdin` 到达 EOF 或 FIFO 写端关闭后对 **StatusLine** 的处理策略。
+    pub status_eof: StatusEofPolicy,
     /// 各区块显隐开关。
     pub sections: SectionsConfig,
     /// 主题配色。
@@ -253,6 +269,8 @@ impl Default for BarConfig {
             section_padding_x: 10,
             tag_labels: (1..=9).map(|n| n.to_string()).collect(),
             hide_empty_tags: false,
+            fifo: None,
+            status_eof: StatusEofPolicy::Clear,
             sections: SectionsConfig::default(),
             theme: ThemeConfig::default(),
         }
@@ -324,6 +342,15 @@ pub struct LayoutSection {
     pub bounds: Rect,
 }
 
+/// 布局帧中的右侧 **StatusLine** 展示区块。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusSection {
+    /// 当前生效的 **StatusLine** 文本快照。
+    pub text: String,
+    /// 逻辑像素边界矩形（右对齐停靠）。
+    pub bounds: Rect,
+}
+
 /// 单个 **Bar** 的不可变布局帧输出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarFrame {
@@ -337,6 +364,8 @@ pub struct BarFrame {
     pub tags: Vec<TagSlot>,
     /// 当前 **Layout** 区块（若合成器尚未推送或已清除则为 `None`）。
     pub layout: Option<LayoutSection>,
+    /// 当前右侧 **StatusLine** 区块（若为空或已禁用则为 `None`）。
+    pub status: Option<StatusSection>,
 }
 
 #[cfg(test)]

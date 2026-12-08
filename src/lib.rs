@@ -7,18 +7,36 @@ pub mod error;
 pub mod model;
 pub(crate) mod protocol;
 pub mod render;
+pub mod status_input;
 pub(crate) mod wayland;
 
 use std::path::PathBuf;
 
 use crate::error::WeirError;
 
+/// `Weir` 主循环启动参数。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunOptions {
+    /// 可选显式 TOML 配置文件路径。
+    pub config: Option<PathBuf>,
+    /// 可选命名管道（FIFO）路径，优先于配置文件中的 `fifo` 字段。
+    pub fifo: Option<PathBuf>,
+}
+
+/// 使用指定启动参数运行 `Weir` 主循环。
+pub fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
+    wayland::run_with_options(options)
+}
+
 /// 使用可选显式配置路径运行 `Weir` 主循环。
 pub fn run_with_config_path(config_path: Option<PathBuf>) -> Result<(), WeirError> {
-    wayland::run_with_config_path(config_path)
+    run_with_options(RunOptions {
+        config: config_path,
+        fifo: None,
+    })
 }
 
 /// 以默认配置查找规则运行 `Weir` 主循环。
 pub fn run() -> Result<(), WeirError> {
-    run_with_config_path(None)
+    run_with_options(RunOptions::default())
 }

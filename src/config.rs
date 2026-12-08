@@ -9,7 +9,8 @@ use serde::Deserialize;
 
 use crate::error::WeirError;
 use crate::model::{
-    BarConfig, BarMargin, BarPosition, Color, SectionsConfig, StylePair, ThemeConfig,
+    BarConfig, BarMargin, BarPosition, Color, SectionsConfig, StatusEofPolicy, StylePair,
+    ThemeConfig,
 };
 
 const CONFIG_DIR_NAME: &str = "weir";
@@ -125,8 +126,26 @@ struct RawBarConfig {
     section_padding_x: Option<u32>,
     tag_labels: Option<Vec<String>>,
     hide_empty_tags: Option<bool>,
+    fifo: Option<String>,
+    status_eof: Option<RawStatusEofPolicy>,
     sections: Option<RawSectionsConfig>,
     theme: Option<RawThemeConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawStatusEofPolicy {
+    Clear,
+    Retain,
+}
+
+impl From<RawStatusEofPolicy> for StatusEofPolicy {
+    fn from(value: RawStatusEofPolicy) -> Self {
+        match value {
+            RawStatusEofPolicy::Clear => Self::Clear,
+            RawStatusEofPolicy::Retain => Self::Retain,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -252,6 +271,19 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
 
     if let Some(hide_empty_tags) = raw.hide_empty_tags {
         cfg.hide_empty_tags = hide_empty_tags;
+    }
+
+    if let Some(fifo) = raw.fifo {
+        if fifo.trim().is_empty() {
+            return Err(WeirError::ConfigValidation(
+                "fifo 路径不能为空字符串（若使用 stdin 请省略该字段）".to_string(),
+            ));
+        }
+        cfg.fifo = Some(PathBuf::from(fifo));
+    }
+
+    if let Some(status_eof) = raw.status_eof {
+        cfg.status_eof = status_eof.into();
     }
 
     if let Some(sections) = raw.sections {

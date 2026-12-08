@@ -1,7 +1,9 @@
 //! Core Bar Engine 公共接缝集成测试（不依赖 Wayland 合成器）。
 
 use weir::engine::{BarEngine, TextMeasurer};
-use weir::model::{BarConfig, CompositorEvent, OutputId, TagMask, TagNumber, TagVisualState};
+use weir::model::{
+    BarConfig, CompositorEvent, OutputId, StatusEofPolicy, TagMask, TagNumber, TagVisualState,
+};
 
 struct FixedWidthMeasurer {
     char_width: u32,
@@ -245,4 +247,120 @@ fn toggles_sections_and_applies_hot_reloaded_config() {
         shown.layout.as_ref().map(|l| l.text.as_str()),
         Some("rivertile")
     );
+}
+
+#[test]
+fn updates_deduplicates_right_aligns_and_applies_eof_policy_for_status_line() {
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let output = OutputId(1);
+    let cfg = BarConfig::default();
+    let pad = cfg.section_padding_x;
+
+    let mut engine = BarEngine::new(cfg);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+
+    // 初始空状态重复空行或 EOF 不触发重绘
+    assert!(!engine.update_status_line(""));
+    assert!(!engine.handle_status_eof());
+
+    // 首次推入有效 StatusLine 触发重绘并右对齐
+    assert!(engine.update_status_line("cpu 12%"));
+    assert_eq!(engine.status_line(), Some("cpu 12%"));
+    // 相同内容不触发重绘
+    assert!(!engine.update_status_line("cpu 12%"));
+
+    let frame = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    let status = frame.status.expect("status section should exist");
+    assert_eq!(status.text, "cpu 12%");
+    let expected_w = ("cpu 12%".chars().count() as u32) * 8 + pad * 2;
+    assert_eq!(status.bounds.width, expected_w);
+    assert_eq!(status.bounds.x + status.bounds.width as i32, 800);
+    assert_eq!(status.bounds.y, 0);
+    assert_eq!(status.bounds.height, 26);
+
+    // 默认 Clear 策略：EOF 清空并触发重绘，再次 EOF 不重复重绘
+    assert!(engine.handle_status_eof());
+    assert_eq!(engine.status_line(), None);
+    let cleared = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    assert!(cleared.status.is_none());
+    assert!(!engine.handle_status_eof());
+
+    // Retain 策略：EOF 保留最后快照且不触发重绘
+    let retain_cfg = BarConfig {
+        status_eof: StatusEofPolicy::Retain,
+        ..BarConfig::default()
+    };
+    engine.update_config(retain_cfg);
+    assert!(engine.update_status_line("mem 42%"));
+    assert!(!engine.handle_status_eof());
+    assert_eq!(engine.status_line(), Some("mem 42%"));
+    let retained = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    assert_eq!(
+        retained.status.as_ref().map(|s| s.text.as_str()),
+        Some("mem 42%")
+    );
+
+    // 禁用 sections.status 时不触发重绘但保留最新快照，重新开启后立即恢复
+    let mut hidden_cfg = engine.config().clone();
+    hidden_cfg.sections.status = false;
+    engine.update_config(hidden_cfg);
+    assert!(!engine.update_status_line("net up"));
+    let hidden_frame = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    assert!(hidden_frame.status.is_none());
+
+    let mut shown_cfg = engine.config().clone();
+    shown_cfg.sections.status = true;
+    engine.update_config(shown_cfg);
+    let restored_frame = engine
+        .build_frame(output, 800, 26, &mut measurer)
+        .expect("frame should exist");
+    assert_eq!(
+        restored_frame.status.as_ref().map(|s| s.text.as_str()),
+        Some("net up")
+    );
+}
+
+#[test]
+fn protects_tags_from_being_overlapped_by_status_line_on_narrow_bar() {
+    let mut measurer = FixedWidthMeasurer { char_width: 10 };
+    let output = OutputId(1);
+    let cfg = BarConfig {
+        tag_labels: vec!["1".into(), "2".into(), "3".into()],
+        tag_padding_x: 5,
+        section_padding_x: 5,
+        ..BarConfig::default()
+    };
+    // 每个 Tag 宽 = 10 + 5*2 = 20，3 个 Tag 共占 0..60
+    let mut engine = BarEngine::new(cfg);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("rivertile".into()),
+    });
+    engine.update_status_line("very-long-status-line");
+
+    let frame = engine
+        .build_frame(output, 100, 24, &mut measurer)
+        .expect("frame should exist");
+    let tags_right = frame
+        .tags
+        .last()
+        .map(|t| t.bounds.x + t.bounds.width as i32)
+        .unwrap_or(0);
+    assert_eq!(tags_right, 60);
+
+    let status = frame.status.expect("remaining 40px should hold status");
+    assert!(status.bounds.x >= tags_right);
+    assert_eq!(status.bounds.x + status.bounds.width as i32, 100);
+    if let Some(layout) = frame.layout {
+        assert!(layout.bounds.x + layout.bounds.width as i32 <= status.bounds.x);
+    }
 }

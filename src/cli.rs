@@ -16,6 +16,10 @@ pub struct CliArgs {
     #[arg(short, long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
+    /// 指定命名管道（FIFO）路径接收 **StatusLine**（优先于配置项，未指定时监听 `stdin`）。
+    #[arg(long, value_name = "PATH")]
+    pub fifo: Option<PathBuf>,
+
     /// 在不连接 Wayland 的情况下校验配置并退出。
     #[arg(long)]
     pub check_config: bool,

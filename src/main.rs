@@ -5,6 +5,7 @@ use std::io;
 use clap::Parser;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use weir::RunOptions;
 use weir::cli::CliArgs;
 
 fn init_tracing(verbose: bool) {
@@ -33,6 +34,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    weir::run_with_config_path(args.config)?;
+    weir::run_with_options(RunOptions {
+        config: args.config,
+        fifo: args.fifo,
+    })?;
     Ok(())
 }
