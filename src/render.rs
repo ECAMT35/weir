@@ -100,22 +100,22 @@ impl BarRenderer {
             );
         }
 
-        if let Some(layout) = &frame.layout {
-            self.draw_section_text(
-                &mut pixmap,
-                &layout.text,
-                layout.bounds,
-                config,
-                line_height,
-            );
-        }
-
-        if let Some(mode) = &frame.mode {
-            self.draw_section_text(&mut pixmap, &mode.text, mode.bounds, config, line_height);
-        }
-
-        if let Some(title) = &frame.title {
-            self.draw_section_text(&mut pixmap, &title.text, title.bounds, config, line_height);
+        let text_sections = [
+            frame
+                .layout
+                .as_ref()
+                .map(|sec| (sec.text.as_str(), sec.bounds)),
+            frame
+                .mode
+                .as_ref()
+                .map(|sec| (sec.text.as_str(), sec.bounds)),
+            frame
+                .title
+                .as_ref()
+                .map(|sec| (sec.text.as_str(), sec.bounds)),
+        ];
+        for (text, bounds) in text_sections.into_iter().flatten() {
+            self.draw_section_text(&mut pixmap, text, bounds, config, line_height);
         }
 
         if let Some(status) = &frame.status {

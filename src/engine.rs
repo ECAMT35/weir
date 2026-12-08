@@ -27,8 +27,8 @@ struct OutputState {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct SeatState {
     focused_output: Option<OutputId>,
-    focused_view: String,
-    mode: String,
+    focused_view: Option<String>,
+    mode: Option<String>,
 }
 
 /// 独立于 Wayland 连接状态的核心状态栏引擎。
@@ -94,7 +94,7 @@ impl BarEngine {
 
     /// 查询指定 **Output** 当前是否持有至少一个 **Seat** 的焦点。
     #[must_use]
-    pub fn is_output_focused(&self, output_id: OutputId) -> bool {
+    pub(crate) fn is_output_focused(&self, output_id: OutputId) -> bool {
         self.focused_seat_for(output_id).is_some()
     }
 
@@ -150,10 +150,11 @@ impl BarEngine {
                 }
             }
             CompositorEvent::SeatFocusedView { seat_id, title } => {
-                self.seats.entry(seat_id).or_default().focused_view = title;
+                self.seats.entry(seat_id).or_default().focused_view =
+                    (!title.is_empty()).then_some(title);
             }
             CompositorEvent::SeatMode { seat_id, name } => {
-                self.seats.entry(seat_id).or_default().mode = name;
+                self.seats.entry(seat_id).or_default().mode = (!name.is_empty()).then_some(name);
             }
         }
     }
@@ -214,44 +215,21 @@ impl BarEngine {
         let focused_seat = self.focused_seat_for(output_id);
         let focused = focused_seat.is_some();
 
-        let mut layout = if self.config.sections.layout {
-            state
-                .layout_name
-                .as_deref()
-                .filter(|name| !name.is_empty())
-                .and_then(|name| {
-                    let bounds = layout_cursor.allocate_text_section(
-                        &self.config,
-                        name,
-                        self.config.section_padding_x,
-                    );
-                    (bounds.width > 0).then(|| LayoutSection {
-                        text: name.to_string(),
-                        bounds,
-                    })
-                })
-        } else {
-            None
-        };
+        let mut layout = allocate_left_section(
+            self.config.sections.layout,
+            state.layout_name.as_deref(),
+            &mut layout_cursor,
+            &self.config,
+            |text, bounds| LayoutSection { text, bounds },
+        );
 
-        let mut mode = if self.config.sections.mode {
-            focused_seat
-                .map(|seat| seat.mode.as_str())
-                .filter(|name| !name.is_empty())
-                .and_then(|name| {
-                    let bounds = layout_cursor.allocate_text_section(
-                        &self.config,
-                        name,
-                        self.config.section_padding_x,
-                    );
-                    (bounds.width > 0).then(|| ModeSection {
-                        text: name.to_string(),
-                        bounds,
-                    })
-                })
-        } else {
-            None
-        };
+        let mut mode = allocate_left_section(
+            self.config.sections.mode,
+            focused_seat.and_then(|seat| seat.mode.as_deref()),
+            &mut layout_cursor,
+            &self.config,
+            |text, bounds| ModeSection { text, bounds },
+        );
 
         let status = if self.config.sections.status {
             self.status_line
@@ -305,16 +283,8 @@ impl BarEngine {
             .and_then(|sec| u32::try_from(sec.bounds.x).ok())
             .unwrap_or(width);
 
-        if let Some(layout_sec) = layout.as_mut()
-            && !clamp_section_to_right_limit(&mut layout_sec.bounds, right_start)
-        {
-            layout = None;
-        }
-        if let Some(mode_sec) = mode.as_mut()
-            && !clamp_section_to_right_limit(&mut mode_sec.bounds, right_start)
-        {
-            mode = None;
-        }
+        clamp_optional_section(&mut layout, right_start, |sec| &mut sec.bounds);
+        clamp_optional_section(&mut mode, right_start, |sec| &mut sec.bounds);
 
         let left_end = mode
             .as_ref()
@@ -332,8 +302,7 @@ impl BarEngine {
 
         let title = if self.config.sections.title && max_title_text_width > 0 {
             focused_seat
-                .map(|seat| seat.focused_view.as_str())
-                .filter(|raw| !raw.is_empty())
+                .and_then(|seat| seat.focused_view.as_deref())
                 .and_then(|raw| {
                     fit_title_to_width(
                         raw,
@@ -373,15 +342,42 @@ impl BarEngine {
     }
 }
 
-/// 将左侧文本区块（`Layout` / `Mode`）裁剪到 `right_limit` 之前；若无剩余宽度则返回 `false`。
-fn clamp_section_to_right_limit(bounds: &mut Rect, right_limit: u32) -> bool {
+/// 在左区游标处按开关与非空条件分配文本区块（用于 `Layout` 与 `Mode`）。
+fn allocate_left_section<T>(
+    enabled: bool,
+    text: Option<&str>,
+    cursor: &mut FrameLayoutCursor<'_>,
+    config: &BarConfig,
+    build: impl FnOnce(String, Rect) -> T,
+) -> Option<T> {
+    if !enabled {
+        return None;
+    }
+    let name = text.filter(|value| !value.is_empty())?;
+    let bounds = cursor.allocate_text_section(config, name, config.section_padding_x);
+    (bounds.width > 0).then(|| build(name.to_string(), bounds))
+}
+
+/// 将左侧文本区块（`Layout` / `Mode`）裁剪到 `right_limit` 之前；若无剩余宽度则置空。
+fn clamp_optional_section<T>(
+    section: &mut Option<T>,
+    right_limit: u32,
+    bounds_of: impl FnOnce(&mut T) -> &mut Rect,
+) {
+    let Some(item) = section.as_mut() else {
+        return;
+    };
+    let bounds = bounds_of(item);
     let start_x = u32::try_from(bounds.x).unwrap_or(0);
     if start_x >= right_limit {
         bounds.width = 0;
-        return false;
+        *section = None;
+        return;
     }
     bounds.width = bounds.width.min(right_limit - start_x);
-    bounds.width > 0
+    if bounds.width == 0 {
+        *section = None;
+    }
 }
 
 /// 在 UTF-8 字符边界上将标题适配到 `max_text_width` 内；超出时截断并追加 `...`。
