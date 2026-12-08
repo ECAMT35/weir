@@ -9,6 +9,14 @@ use calloop::signals::{Signal, Signals};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputData, OutputHandler, OutputInfo, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
+use smithay_client_toolkit::reexports::protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::{self, WpFractionalScaleManagerV1},
+    wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+};
+use smithay_client_toolkit::reexports::protocols::wp::viewporter::client::{
+    wp_viewport::{self, WpViewport},
+    wp_viewporter::{self, WpViewporter},
+};
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
 use smithay_client_toolkit::seat::pointer::{
@@ -35,7 +43,7 @@ use crate::engine::BarEngine;
 use crate::error::WeirError;
 use crate::model::{
     BarConfig, BarFrame, BarPosition, CompositorEvent, OutputId, PointerAction, PointerButton,
-    SeatId, TagMask,
+    ScaleFactor, SeatId, TagMask,
 };
 use crate::process::ProcessReaper;
 use crate::protocol::river_control::zriver_command_callback_v1::{self, ZriverCommandCallbackV1};
@@ -92,6 +100,7 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
             None
         }
     };
+    let (fractional_scale_manager, viewporter) = bind_fractional_scale_protocols(&globals, &qh);
 
     let mut event_loop: EventLoop<WeirApp> = EventLoop::try_new()
         .map_err(|err| WeirError::Wayland(format!("创建 calloop 事件循环失败: {err}")))?;
@@ -127,6 +136,8 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         shm,
         river_status_manager,
         river_control,
+        fractional_scale_manager,
+        viewporter,
         config_path: options.config,
         cli_fifo: options.fifo,
         engine,
@@ -157,12 +168,105 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
     Ok(())
 }
 
+fn bind_fractional_scale_protocols(
+    globals: &wayland_client::globals::GlobalList,
+    qh: &QueueHandle<WeirApp>,
+) -> (Option<WpFractionalScaleManagerV1>, Option<WpViewporter>) {
+    let Ok(manager) =
+        globals.bind::<WpFractionalScaleManagerV1, _, _>(qh, 1..=1, FractionalScaleManagerData)
+    else {
+        debug!("缺少 wp_fractional_scale_manager_v1，降级使用整数 buffer_scale");
+        return (None, None);
+    };
+    let Ok(viewporter) = globals.bind::<WpViewporter, _, _>(qh, 1..=1, ViewporterData) else {
+        debug!("缺少 wp_viewporter，降级使用整数 buffer_scale");
+        manager.destroy();
+        return (None, None);
+    };
+    (Some(manager), Some(viewporter))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SurfaceCommitScale {
+    Viewport {
+        logical_width: i32,
+        logical_height: i32,
+    },
+    IntegerBufferScale(i32),
+}
+
+/// 单个 **Bar** 表面的缩放状态（支持 `wp_fractional_scale_v1` 与整数 `buffer_scale` 无缝降级）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SurfaceScaleState {
+    fractional_enabled: bool,
+    integer_scale: i32,
+    fractional_120: Option<u32>,
+}
+
+impl SurfaceScaleState {
+    fn new(initial_integer_scale: i32, fractional_enabled: bool) -> Self {
+        Self {
+            fractional_enabled,
+            integer_scale: initial_integer_scale.max(1),
+            fractional_120: None,
+        }
+    }
+
+    fn effective_scale(self) -> ScaleFactor {
+        if self.fractional_enabled
+            && let Some(numerator) = self.fractional_120
+        {
+            return ScaleFactor::from_120ths(numerator);
+        }
+        ScaleFactor::from_integer(self.integer_scale)
+    }
+
+    fn set_integer_scale(&mut self, new_scale: i32) -> bool {
+        let prev = self.effective_scale();
+        self.integer_scale = new_scale.max(1);
+        self.effective_scale() != prev
+    }
+
+    fn set_fractional_120(&mut self, scale_120: u32) -> bool {
+        if !self.fractional_enabled {
+            return false;
+        }
+        let prev = self.effective_scale();
+        self.fractional_120 = Some(scale_120.max(1));
+        self.effective_scale() != prev
+    }
+
+    fn physical_dimensions(self, logical_width: u32, logical_height: u32) -> (u32, u32) {
+        let scale = self.effective_scale();
+        (
+            scale.scale_size(logical_width),
+            scale.scale_size(logical_height),
+        )
+    }
+
+    fn commit_mode(self, logical_width: u32, logical_height: u32) -> Option<SurfaceCommitScale> {
+        if self.fractional_enabled {
+            let lw = i32::try_from(logical_width).ok().filter(|&v| v > 0)?;
+            let lh = i32::try_from(logical_height).ok().filter(|&v| v > 0)?;
+            Some(SurfaceCommitScale::Viewport {
+                logical_width: lw,
+                logical_height: lh,
+            })
+        } else {
+            Some(SurfaceCommitScale::IntegerBufferScale(self.integer_scale))
+        }
+    }
+}
+
 /// 已挂载到单个 **Output** 的 **Bar** 实例状态。
 struct ActiveBar {
     output_id: OutputId,
     wl_output: wl_output::WlOutput,
     river_status: ZriverOutputStatusV1,
     layer: LayerSurface,
+    fractional_scale: Option<WpFractionalScaleV1>,
+    viewport: Option<WpViewport>,
+    scale_state: SurfaceScaleState,
     pool: SlotPool,
     active_buffer: Option<Buffer>,
     last_frame: Option<BarFrame>,
@@ -198,18 +302,25 @@ impl ActiveBar {
         config: &BarConfig,
         renderer: &mut BarRenderer,
     ) -> bool {
-        let Ok(width_i32) = i32::try_from(self.width) else {
+        let scale = self.scale_state.effective_scale();
+        let (phys_width, phys_height) = self
+            .scale_state
+            .physical_dimensions(self.width, self.height);
+        let Ok(phys_w_i32) = i32::try_from(phys_width) else {
             return false;
         };
-        let Ok(height_i32) = i32::try_from(self.height) else {
+        let Ok(phys_h_i32) = i32::try_from(phys_height) else {
             return false;
         };
-        let stride = width_i32.saturating_mul(4);
+        let Some(commit_mode) = self.scale_state.commit_mode(self.width, self.height) else {
+            return false;
+        };
+        let stride = phys_w_i32.saturating_mul(4);
 
         let (buffer, canvas) =
             match self
                 .pool
-                .create_buffer(width_i32, height_i32, stride, wl_shm::Format::Argb8888)
+                .create_buffer(phys_w_i32, phys_h_i32, stride, wl_shm::Format::Argb8888)
             {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -218,19 +329,33 @@ impl ActiveBar {
                 }
             };
 
-        if let Err(err) = renderer.render_into_argb8888(frame, config, canvas) {
+        if let Err(err) = renderer.render_into_argb8888_scaled(frame, config, scale, canvas) {
             warn!("光栅化 Bar 帧失败: {err}");
             return false;
         }
 
-        if let Err(err) = buffer.attach_to(self.layer.wl_surface()) {
+        let surface = self.layer.wl_surface();
+        match commit_mode {
+            SurfaceCommitScale::Viewport {
+                logical_width,
+                logical_height,
+            } => {
+                surface.set_buffer_scale(1);
+                if let Some(viewport) = &self.viewport {
+                    viewport.set_destination(logical_width, logical_height);
+                }
+            }
+            SurfaceCommitScale::IntegerBufferScale(factor) => {
+                surface.set_buffer_scale(factor);
+            }
+        }
+
+        if let Err(err) = buffer.attach_to(surface) {
             warn!("附加 wl_buffer 到 surface 失败: {err}");
             return false;
         }
 
-        self.layer
-            .wl_surface()
-            .damage_buffer(0, 0, width_i32, height_i32);
+        surface.damage_buffer(0, 0, phys_w_i32, phys_h_i32);
         self.layer.commit();
         self.active_buffer = Some(buffer);
         true
@@ -239,6 +364,12 @@ impl ActiveBar {
 
 impl Drop for ActiveBar {
     fn drop(&mut self) {
+        if let Some(fs) = self.fractional_scale.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
         self.river_status.destroy();
     }
 }
@@ -348,6 +479,8 @@ struct WeirApp {
     shm: Shm,
     river_status_manager: ZriverStatusManagerV1,
     river_control: Option<ZriverControlV1>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
     config_path: Option<PathBuf>,
     cli_fifo: Option<PathBuf>,
     engine: BarEngine,
@@ -363,6 +496,12 @@ impl Drop for WeirApp {
     fn drop(&mut self) {
         if let Some(control) = self.river_control.take() {
             control.destroy();
+        }
+        if let Some(mgr) = self.fractional_scale_manager.take() {
+            mgr.destroy();
+        }
+        if let Some(vp) = self.viewporter.take() {
+            vp.destroy();
         }
     }
 }
@@ -406,7 +545,11 @@ impl WeirApp {
         });
 
         if self.engine.is_output_allowed(output_id) {
-            if !self.bars.contains_key(&output_id) {
+            if let Some(bar) = self.bars.get_mut(&output_id) {
+                if bar.scale_state.set_integer_scale(info.scale_factor) {
+                    bar.dirty = true;
+                }
+            } else {
                 self.mount_bar_on_output(qh, output, &info);
             }
         } else {
@@ -429,8 +572,12 @@ impl WeirApp {
             .filter(|&w| w > 0)
             .unwrap_or(1280);
 
-        let initial_pool_bytes = (initial_width as usize)
-            .saturating_mul(bar_height as usize)
+        let fractional_enabled =
+            self.fractional_scale_manager.is_some() && self.viewporter.is_some();
+        let scale_state = SurfaceScaleState::new(info.scale_factor, fractional_enabled);
+        let (init_phys_w, init_phys_h) = scale_state.physical_dimensions(initial_width, bar_height);
+        let initial_pool_bytes = (init_phys_w as usize)
+            .saturating_mul(init_phys_h as usize)
             .saturating_mul(4)
             .saturating_mul(2)
             .max(4096);
@@ -457,12 +604,30 @@ impl WeirApp {
             Some(output),
         );
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+
+        let (fractional_scale, viewport) = match (
+            self.fractional_scale_manager.as_ref(),
+            self.viewporter.as_ref(),
+        ) {
+            (Some(mgr), Some(vp)) => (
+                Some(mgr.get_fractional_scale(
+                    layer.wl_surface(),
+                    qh,
+                    FractionalScaleData(output_id),
+                )),
+                Some(vp.get_viewport(layer.wl_surface(), qh, ViewportData)),
+            ),
+            _ => (None, None),
+        };
+
         apply_layer_geometry(&layer, self.engine.config(), bar_height);
 
         info!(
             output_id = output_id.0,
             output_name = info.name.as_deref().unwrap_or("<unnamed>"),
             bar_height,
+            fractional_scaling = fractional_scale.is_some(),
+            initial_scale = scale_state.effective_scale().as_f32(),
             "已在 Output 上挂载 Bar"
         );
 
@@ -473,6 +638,9 @@ impl WeirApp {
                 wl_output: output.clone(),
                 river_status,
                 layer,
+                fractional_scale,
+                viewport,
+                scale_state,
                 pool,
                 active_buffer: None,
                 last_frame: None,
@@ -840,14 +1008,100 @@ fn resolve_output_id(state: &WeirApp, output: &wl_output::WlOutput) -> Option<Ou
         })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct FractionalScaleManagerData;
+
+impl Dispatch2<WpFractionalScaleManagerV1, WeirApp> for FractionalScaleManagerData {
+    fn event(
+        &self,
+        _state: &mut WeirApp,
+        _proxy: &WpFractionalScaleManagerV1,
+        _event: wp_fractional_scale_manager_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<WeirApp>,
+    ) {
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FractionalScaleData(OutputId);
+
+impl Dispatch2<WpFractionalScaleV1, WeirApp> for FractionalScaleData {
+    fn event(
+        &self,
+        state: &mut WeirApp,
+        _proxy: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<WeirApp>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event
+            && let Some(bar) = state.bars.get_mut(&self.0)
+            && bar.scale_state.set_fractional_120(scale)
+        {
+            bar.dirty = true;
+            debug!(
+                output_id = self.0.0,
+                scale_120 = scale,
+                effective_scale = bar.scale_state.effective_scale().as_f32(),
+                "收到 wp_fractional_scale_v1 缩放更新，标记 Bar 重绘"
+            );
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewporterData;
+
+impl Dispatch2<WpViewporter, WeirApp> for ViewporterData {
+    fn event(
+        &self,
+        _state: &mut WeirApp,
+        _proxy: &WpViewporter,
+        _event: wp_viewporter::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<WeirApp>,
+    ) {
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewportData;
+
+impl Dispatch2<WpViewport, WeirApp> for ViewportData {
+    fn event(
+        &self,
+        _state: &mut WeirApp,
+        _proxy: &WpViewport,
+        _event: wp_viewport::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<WeirApp>,
+    ) {
+    }
+}
+
 impl CompositorHandler for WeirApp {
     fn scale_factor_changed(
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
-        _new_factor: i32,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        if let Some(bar) = self
+            .bars
+            .values_mut()
+            .find(|bar| bar.layer.wl_surface() == surface)
+            && bar.scale_state.set_integer_scale(new_factor)
+        {
+            bar.dirty = true;
+            debug!(
+                output_id = bar.output_id.0,
+                new_factor,
+                effective_scale = bar.scale_state.effective_scale().as_f32(),
+                "Output 整数缩放因子变更，标记 Bar 重绘"
+            );
+        }
     }
 
     fn transform_changed(
@@ -1204,5 +1458,51 @@ mod tests {
             }),
             vec![PointerButton::ScrollDown, PointerButton::ScrollDown]
         );
+    }
+
+    #[test]
+    fn surface_scale_state_supports_fractional_viewport_and_integer_fallback_per_output() {
+        // 1. 合成器支持分数缩放：优先采用 preferred_scale，使用 Viewport 并保持 buffer_scale = 1
+        let mut main_bar = SurfaceScaleState::new(2, true);
+        assert_eq!(main_bar.effective_scale(), ScaleFactor::from_integer(2));
+        assert_eq!(
+            main_bar.commit_mode(640, 26),
+            Some(SurfaceCommitScale::Viewport {
+                logical_width: 640,
+                logical_height: 26,
+            })
+        );
+
+        assert!(main_bar.set_fractional_120(180)); // 1.5x
+        assert!(!main_bar.set_fractional_120(180)); // 重复推送不触发脏标记
+        assert_eq!(main_bar.effective_scale(), ScaleFactor::from_120ths(180));
+        assert_eq!(main_bar.physical_dimensions(640, 26), (960, 39));
+
+        // 整数 scale_factor_changed 在分数缩放生效时不覆写 1.5x
+        assert!(!main_bar.set_integer_scale(2));
+        assert_eq!(main_bar.effective_scale(), ScaleFactor::from_120ths(180));
+
+        // 运行期变更为 1.25x
+        assert!(main_bar.set_fractional_120(150));
+        assert_eq!(main_bar.physical_dimensions(640, 26), (800, 33));
+
+        // 2. 异构副屏无分数缩放（或合成器不支持时无缝降级至整数 buffer_scale）
+        let mut sub_bar = SurfaceScaleState::new(1, false);
+        assert_eq!(sub_bar.effective_scale(), ScaleFactor::ONE);
+        assert_eq!(sub_bar.physical_dimensions(800, 26), (800, 26));
+        assert_eq!(
+            sub_bar.commit_mode(800, 26),
+            Some(SurfaceCommitScale::IntegerBufferScale(1))
+        );
+        assert!(!sub_bar.set_fractional_120(180));
+        assert!(sub_bar.set_integer_scale(2));
+        assert_eq!(sub_bar.physical_dimensions(800, 26), (1600, 52));
+        assert_eq!(
+            sub_bar.commit_mode(800, 26),
+            Some(SurfaceCommitScale::IntegerBufferScale(2))
+        );
+
+        // 主屏保持 1.25x，不受副屏变更影响
+        assert_eq!(main_bar.physical_dimensions(640, 26), (800, 33));
     }
 }

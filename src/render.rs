@@ -7,7 +7,9 @@ use tiny_skia::{BlendMode, Color as SkiaColor, Paint, Pixmap, Rect as SkiaRect, 
 
 use crate::engine::TextMeasurer;
 use crate::error::WeirError;
-use crate::model::{BarConfig, BarFrame, Color, Rect, StatusSection, StylePair, TagVisualState};
+use crate::model::{
+    BarConfig, BarFrame, Color, Rect, ScaleFactor, StatusSection, StylePair, TagVisualState,
+};
 
 /// 基于 `cosmic-text` 与 `tiny-skia` 的纯 CPU 状态栏渲染器。
 pub struct BarRenderer {
@@ -47,26 +49,63 @@ impl BarRenderer {
         text_height.saturating_add(config.vertical_padding.saturating_mul(2))
     }
 
-    /// 将布局帧光栅化为新分配的 ARGB8888 字节缓冲（小端 `[B, G, R, A]` 预乘 Alpha）。
+    /// 将布局帧以 `1.0x` 缩放光栅化为新分配的 ARGB8888 字节缓冲（小端 `[B, G, R, A]` 预乘 Alpha）。
     pub fn render_argb8888(
         &mut self,
         frame: &BarFrame,
         config: &BarConfig,
     ) -> Result<Vec<u8>, WeirError> {
-        let byte_len = expected_argb8888_len(frame.width, frame.height)?;
+        self.render_argb8888_scaled(frame, config, ScaleFactor::ONE)
+    }
+
+    /// 将布局帧按指定缩放因子光栅化为新分配的 ARGB8888 字节缓冲（小端 `[B, G, R, A]` 预乘 Alpha）。
+    pub fn render_argb8888_scaled(
+        &mut self,
+        frame: &BarFrame,
+        config: &BarConfig,
+        scale: ScaleFactor,
+    ) -> Result<Vec<u8>, WeirError> {
+        if frame.width == 0 || frame.height == 0 {
+            return Err(WeirError::InvalidSurfaceSize {
+                width: frame.width,
+                height: frame.height,
+            });
+        }
+        let phys_width = scale.scale_size(frame.width);
+        let phys_height = scale.scale_size(frame.height);
+        let byte_len = expected_argb8888_len(phys_width, phys_height)?;
         let mut out = vec![0u8; byte_len];
-        self.render_into_argb8888(frame, config, &mut out)?;
+        self.render_into_argb8888_scaled(frame, config, scale, &mut out)?;
         Ok(out)
     }
 
-    /// 将布局帧直接光栅化到调用方提供的 ARGB8888 目标切片。
+    /// 将布局帧以 `1.0x` 缩放直接光栅化到调用方提供的 ARGB8888 目标切片。
     pub fn render_into_argb8888(
         &mut self,
         frame: &BarFrame,
         config: &BarConfig,
         target: &mut [u8],
     ) -> Result<(), WeirError> {
-        let expected = expected_argb8888_len(frame.width, frame.height)?;
+        self.render_into_argb8888_scaled(frame, config, ScaleFactor::ONE, target)
+    }
+
+    /// 将布局帧按指定缩放因子直接光栅化到调用方提供的 ARGB8888 目标切片。
+    pub fn render_into_argb8888_scaled(
+        &mut self,
+        frame: &BarFrame,
+        config: &BarConfig,
+        scale: ScaleFactor,
+        target: &mut [u8],
+    ) -> Result<(), WeirError> {
+        if frame.width == 0 || frame.height == 0 {
+            return Err(WeirError::InvalidSurfaceSize {
+                width: frame.width,
+                height: frame.height,
+            });
+        }
+        let phys_width = scale.scale_size(frame.width);
+        let phys_height = scale.scale_size(frame.height);
+        let expected = expected_argb8888_len(phys_width, phys_height)?;
         if target.len() < expected {
             return Err(WeirError::BufferTooSmall {
                 expected,
@@ -75,9 +114,9 @@ impl BarRenderer {
         }
 
         let mut pixmap =
-            Pixmap::new(frame.width, frame.height).ok_or(WeirError::InvalidSurfaceSize {
-                width: frame.width,
-                height: frame.height,
+            Pixmap::new(phys_width, phys_height).ok_or(WeirError::InvalidSurfaceSize {
+                width: phys_width,
+                height: phys_height,
             })?;
 
         let bar_bg = config.theme.effective_bar_bg(frame.focused);
@@ -88,15 +127,18 @@ impl BarRenderer {
 
         for slot in &frame.tags {
             let style = tag_style(slot.state, frame.focused, config);
-            fill_rect(&mut pixmap, slot.bounds, style.bg, BlendMode::Source);
+            let phys_bounds = scale.scale_rect(slot.bounds);
+            fill_rect(&mut pixmap, phys_bounds, style.bg, BlendMode::Source);
             self.draw_text(
                 &mut pixmap,
                 TextDrawRequest {
                     text: &slot.label,
-                    bounds: slot.bounds,
+                    logical_bounds: slot.bounds,
+                    phys_bounds,
                     fg: style.fg,
                     config,
                     line_height,
+                    scale,
                     align: TextAlign::Center,
                 },
             );
@@ -117,39 +159,29 @@ impl BarRenderer {
                 .map(|sec| (sec.text.as_str(), sec.bounds)),
         ];
         for (text, bounds) in text_sections.into_iter().flatten() {
-            self.draw_section_text(&mut pixmap, text, bounds, bar_fg, config, line_height);
+            let logical_inset = inset_section_bounds(bounds, config.section_padding_x);
+            let phys_inset = scale.scale_rect(logical_inset);
+            self.draw_text(
+                &mut pixmap,
+                TextDrawRequest {
+                    text,
+                    logical_bounds: logical_inset,
+                    phys_bounds: phys_inset,
+                    fg: bar_fg,
+                    config,
+                    line_height,
+                    scale,
+                    align: TextAlign::Left,
+                },
+            );
         }
 
         if let Some(status) = &frame.status {
-            self.draw_status_section(&mut pixmap, status, config, line_height);
+            self.draw_status_section(&mut pixmap, status, config, line_height, scale);
         }
 
         copy_rgba_premultiplied_to_argb8888(pixmap.data(), &mut target[..expected]);
         Ok(())
-    }
-
-    /// 在指定区块内按水平内边距左对齐绘制纯文本。
-    fn draw_section_text(
-        &mut self,
-        pixmap: &mut Pixmap,
-        text: &str,
-        bounds: Rect,
-        fg: Color,
-        config: &BarConfig,
-        line_height: f32,
-    ) {
-        let inset_bounds = inset_section_bounds(bounds, config.section_padding_x);
-        self.draw_text(
-            pixmap,
-            TextDrawRequest {
-                text,
-                bounds: inset_bounds,
-                fg,
-                config,
-                line_height,
-                align: TextAlign::Left,
-            },
-        );
     }
 
     /// 逐片段绘制 **StatusLine**（支持局部前景与局部背景色块，越界自动裁剪）。
@@ -159,36 +191,44 @@ impl BarRenderer {
         status: &StatusSection,
         config: &BarConfig,
         line_height: f32,
+        scale: ScaleFactor,
     ) {
-        let inset = inset_section_bounds(status.bounds, config.section_padding_x);
-        if inset.width == 0 || inset.height == 0 {
+        let logical_inset = inset_section_bounds(status.bounds, config.section_padding_x);
+        let phys_inset = scale.scale_rect(logical_inset);
+        if phys_inset.width == 0 || phys_inset.height == 0 {
             return;
         }
 
-        let y_offset = inset.y as f32 + ((inset.height as f32 - line_height) * 0.5).max(0.0);
-        let inset_right = inset
+        let scale_f32 = scale.as_f32();
+        let phys_line_height = line_height * scale_f32;
+        let y_offset =
+            phys_inset.y as f32 + ((phys_inset.height as f32 - phys_line_height) * 0.5).max(0.0);
+        let phys_inset_right = phys_inset
             .x
-            .saturating_add(i32::try_from(inset.width).unwrap_or(i32::MAX));
-        let mut cursor_x = inset.x;
+            .saturating_add(i32::try_from(phys_inset.width).unwrap_or(i32::MAX));
+        let mut logical_cursor_x = logical_inset.x;
 
         for segment in status.segments() {
-            if cursor_x >= inset_right {
+            let phys_x0 = scale.scale_coord(logical_cursor_x).max(phys_inset.x);
+            if phys_x0 >= phys_inset_right {
                 break;
             }
             let buffer = self.shape_single_line(segment.text, config, line_height, None);
-            let seg_w = buffer_max_line_width(&buffer);
-            let avail_w = u32::try_from(inset_right - cursor_x).unwrap_or(0);
-            let bg_w = seg_w.min(avail_w);
+            let seg_logical_w = buffer_max_line_width(&buffer);
+            let next_logical_x =
+                logical_cursor_x.saturating_add(i32::try_from(seg_logical_w).unwrap_or(i32::MAX));
+            let phys_x1 = scale.scale_coord(next_logical_x).min(phys_inset_right);
+            let bg_w = u32::try_from(phys_x1.saturating_sub(phys_x0)).unwrap_or(0);
             if let Some(bg_color) = segment.bg
                 && bg_w > 0
             {
                 fill_rect(
                     pixmap,
                     Rect {
-                        x: cursor_x,
-                        y: inset.y,
+                        x: phys_x0,
+                        y: phys_inset.y,
                         width: bg_w,
-                        height: inset.height,
+                        height: phys_inset.height,
                     },
                     bg_color,
                     BlendMode::SourceOver,
@@ -197,12 +237,15 @@ impl BarRenderer {
             self.draw_buffer_glyphs(
                 pixmap,
                 &buffer,
-                inset,
-                |_line_w| cursor_x as f32,
-                y_offset,
-                segment.fg,
+                GlyphDrawTarget {
+                    clip_bounds: phys_inset,
+                    scale_f32,
+                    y_offset,
+                    fg: segment.fg,
+                },
+                |_line_w| phys_x0 as f32,
             );
-            cursor_x = cursor_x.saturating_add(i32::try_from(seg_w).unwrap_or(i32::MAX));
+            logical_cursor_x = next_logical_x;
         }
     }
 
@@ -267,7 +310,12 @@ impl BarRenderer {
 
     /// 使用 `cosmic-text` 对单行文本整形并光栅化到 `Pixmap`。
     fn draw_text(&mut self, pixmap: &mut Pixmap, req: TextDrawRequest<'_>) {
-        if req.text.is_empty() || req.bounds.width == 0 || req.bounds.height == 0 {
+        if req.text.is_empty()
+            || req.logical_bounds.width == 0
+            || req.logical_bounds.height == 0
+            || req.phys_bounds.width == 0
+            || req.phys_bounds.height == 0
+        {
             return;
         }
 
@@ -275,41 +323,51 @@ impl BarRenderer {
             req.text,
             req.config,
             req.line_height,
-            Some((req.bounds.width as f32, req.bounds.height as f32)),
+            Some((
+                req.logical_bounds.width as f32,
+                req.logical_bounds.height as f32,
+            )),
         );
 
-        let y_offset =
-            req.bounds.y as f32 + ((req.bounds.height as f32 - req.line_height) * 0.5).max(0.0);
+        let scale_f32 = req.scale.as_f32();
+        let phys_line_height = req.line_height * scale_f32;
+        let y_offset = req.phys_bounds.y as f32
+            + ((req.phys_bounds.height as f32 - phys_line_height) * 0.5).max(0.0);
 
         self.draw_buffer_glyphs(
             pixmap,
             &buffer,
-            req.bounds,
+            GlyphDrawTarget {
+                clip_bounds: req.phys_bounds,
+                scale_f32,
+                y_offset,
+                fg: req.fg,
+            },
             |line_w| match req.align {
-                TextAlign::Left => req.bounds.x as f32,
+                TextAlign::Left => req.phys_bounds.x as f32,
                 TextAlign::Center => {
-                    req.bounds.x as f32 + ((req.bounds.width as f32 - line_w) * 0.5).max(0.0)
+                    req.phys_bounds.x as f32
+                        + ((req.phys_bounds.width as f32 - line_w * scale_f32) * 0.5).max(0.0)
                 }
             },
-            y_offset,
-            req.fg,
         );
     }
 
-    /// 将已整形 `Buffer` 的字形光栅化并裁剪合成到 `Pixmap`。
+    /// 将已整形 `Buffer` 的字形按物理缩放倍率光栅化并裁剪合成到 `Pixmap`。
     fn draw_buffer_glyphs(
         &mut self,
         pixmap: &mut Pixmap,
         buffer: &Buffer,
-        clip_bounds: Rect,
+        target: GlyphDrawTarget,
         mut x_for_line: impl FnMut(f32) -> f32,
-        y_offset: f32,
-        fg: Color,
     ) {
         for run in buffer.layout_runs() {
             let x_offset = x_for_line(run.line_w);
             for glyph in run.glyphs {
-                let physical = glyph.physical((x_offset, y_offset + run.line_y), 1.0);
+                let physical = glyph.physical(
+                    (x_offset, target.y_offset + run.line_y * target.scale_f32),
+                    target.scale_f32,
+                );
                 let Some(image) = self
                     .swash_cache
                     .get_image(&mut self.font_system, physical.cache_key)
@@ -317,7 +375,14 @@ impl BarRenderer {
                     continue;
                 };
 
-                blend_swash_image(pixmap, clip_bounds, physical.x, physical.y, image, fg);
+                blend_swash_image(
+                    pixmap,
+                    target.clip_bounds,
+                    physical.x,
+                    physical.y,
+                    image,
+                    target.fg,
+                );
             }
         }
     }
@@ -355,11 +420,20 @@ fn inset_section_bounds(bounds: Rect, padding_x: u32) -> Rect {
 
 struct TextDrawRequest<'a> {
     text: &'a str,
-    bounds: Rect,
+    logical_bounds: Rect,
+    phys_bounds: Rect,
     fg: Color,
     config: &'a BarConfig,
     line_height: f32,
+    scale: ScaleFactor,
     align: TextAlign,
+}
+
+struct GlyphDrawTarget {
+    clip_bounds: Rect,
+    scale_f32: f32,
+    y_offset: f32,
+    fg: Color,
 }
 
 #[derive(Debug, Clone, Copy)]

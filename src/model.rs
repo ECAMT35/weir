@@ -181,6 +181,117 @@ impl Rect {
     }
 }
 
+/// 表面显示缩放因子（内部以 `1/120` 为最小步进单位，兼容整数 `buffer_scale` 与 `wp_fractional_scale_v1`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScaleFactor(u32);
+
+impl Default for ScaleFactor {
+    fn default() -> Self {
+        Self::ONE
+    }
+}
+
+impl ScaleFactor {
+    /// 1.0x 原生缩放（120 / 120）。
+    pub const ONE: Self = Self(120);
+
+    /// 由 `wp_fractional_scale_v1` 提供的 `1/120` 分子值构造缩放因子（最小钳位到 `1`）。
+    #[must_use]
+    pub const fn from_120ths(numerator: u32) -> Self {
+        if numerator == 0 {
+            Self(1)
+        } else {
+            Self(numerator)
+        }
+    }
+
+    /// 由 Wayland 整数 `buffer_scale` 构造缩放因子（小于 `1` 时钳位到 `1`）。
+    #[must_use]
+    pub const fn from_integer(scale: i32) -> Self {
+        if scale <= 1 {
+            Self::ONE
+        } else {
+            Self((scale as u32).saturating_mul(120))
+        }
+    }
+
+    /// 返回以 `120` 为分母的缩放分子值。
+    #[must_use]
+    pub const fn numerator_120(self) -> u32 {
+        self.0
+    }
+
+    /// 返回 `f32` 浮点倍率。
+    #[must_use]
+    pub const fn as_f32(self) -> f32 {
+        self.0 as f32 / 120.0
+    }
+
+    /// 返回 `f64` 浮点倍率。
+    #[must_use]
+    pub const fn as_f64(self) -> f64 {
+        self.0 as f64 / 120.0
+    }
+
+    /// 将逻辑尺寸按远离零的四舍五入换算为物理像素尺寸（正尺寸至少返回 `1`）。
+    #[must_use]
+    pub const fn scale_size(self, logical: u32) -> u32 {
+        if logical == 0 {
+            return 0;
+        }
+        let scaled = ((logical as u64)
+            .saturating_mul(self.0 as u64)
+            .saturating_add(60))
+            / 120;
+        if scaled == 0 {
+            1
+        } else if scaled > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            scaled as u32
+        }
+    }
+
+    /// 将有符号逻辑坐标按远离零的四舍五入换算为物理像素坐标。
+    #[must_use]
+    pub const fn scale_coord(self, logical: i32) -> i32 {
+        let num = self.0 as i64;
+        let scaled = if logical >= 0 {
+            ((logical as i64) * num + 60) / 120
+        } else {
+            -(((-(logical as i64)) * num + 60) / 120)
+        };
+        if scaled > i32::MAX as i64 {
+            i32::MAX
+        } else if scaled < i32::MIN as i64 {
+            i32::MIN
+        } else {
+            scaled as i32
+        }
+    }
+
+    /// 按边界点映射将逻辑矩形换算为物理像素矩形，保证相邻区块无缝隙且不重叠。
+    #[must_use]
+    pub fn scale_rect(self, rect: Rect) -> Rect {
+        let left = self.scale_coord(rect.x);
+        let top = self.scale_coord(rect.y);
+        let right = self.scale_coord(
+            rect.x
+                .saturating_add(i32::try_from(rect.width).unwrap_or(i32::MAX)),
+        );
+        let bottom = self.scale_coord(
+            rect.y
+                .saturating_add(i32::try_from(rect.height).unwrap_or(i32::MAX)),
+        );
+        Rect {
+            x: left,
+            y: top,
+            width: u32::try_from(right.saturating_sub(left)).unwrap_or(0),
+            height: u32::try_from(bottom.saturating_sub(top)).unwrap_or(0),
+        }
+    }
+}
+
 /// 单个 **Tag** 区块的样式配对。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StylePair {
@@ -863,5 +974,68 @@ mod tests {
         assert!(combined.contains(t1));
         assert!(!combined.contains(t9));
         assert!(combined.contains(t32));
+    }
+
+    #[test]
+    fn scale_factor_rounds_physical_sizes_and_aligns_adjacent_rects() {
+        assert_eq!(ScaleFactor::ONE.numerator_120(), 120);
+        assert_eq!(ScaleFactor::from_integer(0), ScaleFactor::ONE);
+        assert_eq!(ScaleFactor::from_integer(-2), ScaleFactor::ONE);
+        assert_eq!(ScaleFactor::from_integer(2).numerator_120(), 240);
+        assert_eq!(ScaleFactor::from_120ths(150).as_f32(), 1.25);
+        assert_eq!(ScaleFactor::from_120ths(180).as_f64(), 1.5);
+
+        // 1.0x / 1.25x / 1.5x / 2.0x 尺寸按远离零的四舍五入对齐
+        let s100 = ScaleFactor::ONE;
+        let s125 = ScaleFactor::from_120ths(150);
+        let s150 = ScaleFactor::from_120ths(180);
+        let s200 = ScaleFactor::from_integer(2);
+
+        assert_eq!(s100.scale_size(640), 640);
+        assert_eq!(s125.scale_size(640), 800);
+        assert_eq!(s150.scale_size(640), 960);
+        assert_eq!(s200.scale_size(640), 1280);
+
+        // 26 * 1.25 = 32.5 -> 33；25 * 1.5 = 37.5 -> 38；0 保持 0
+        assert_eq!(s125.scale_size(26), 33);
+        assert_eq!(s150.scale_size(25), 38);
+        assert_eq!(s150.scale_size(0), 0);
+
+        // 相邻矩形在 1.5x 下共享精确边界，无间隙且无重叠
+        let left = Rect {
+            x: 0,
+            y: 0,
+            width: 25,
+            height: 26,
+        };
+        let middle = Rect {
+            x: 25,
+            y: 0,
+            width: 25,
+            height: 26,
+        };
+        let right = Rect {
+            x: 50,
+            y: 0,
+            width: 25,
+            height: 26,
+        };
+
+        let p_left = s150.scale_rect(left);
+        let p_middle = s150.scale_rect(middle);
+        let p_right = s150.scale_rect(right);
+
+        assert_eq!(
+            p_left,
+            Rect {
+                x: 0,
+                y: 0,
+                width: 38,
+                height: 39
+            }
+        );
+        assert_eq!(p_middle.x, p_left.x + p_left.width as i32);
+        assert_eq!(p_right.x, p_middle.x + p_middle.width as i32);
+        assert_eq!(p_right.x + p_right.width as i32, s150.scale_size(75) as i32);
     }
 }

@@ -1,7 +1,10 @@
 //! 纯 Rust 像素光栅化公共接缝集成测试（不依赖 Wayland 合成器）。
 
 use weir::engine::BarEngine;
-use weir::model::{BarConfig, Color, CompositorEvent, OutputId, SeatId, TagMask};
+use weir::model::{
+    BarConfig, BarHitTarget, Color, CompositorEvent, OutputId, ScaleFactor, SeatId, TagMask,
+    TagNumber,
+};
 use weir::render::BarRenderer;
 
 fn argb_le_bytes(color: Color) -> [u8; 4] {
@@ -549,4 +552,263 @@ fn differentiates_focused_and_unfocused_bar_pixels_and_applies_theme_overrides()
         &custom_unfocused[right_edge_idx..right_edge_idx + 4],
         &argb_le_bytes(Color::rgb(0x10, 0x12, 0x18))
     );
+}
+
+fn glyph_bounding_box_in_rect(
+    buf: &[u8],
+    stride_width: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bg: [u8; 4],
+) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for py in y..(y + h) {
+        for px in x..(x + w) {
+            let idx = ((py * stride_width + px) * 4) as usize;
+            if buf[idx..idx + 4] != bg {
+                found = true;
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+        }
+    }
+
+    found.then_some((min_x, min_y, max_x, max_y))
+}
+
+#[test]
+fn renders_scaled_buffers_at_100_125_150_200_with_centered_glyphs_and_seamless_bounds() {
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let logical_height = renderer.bar_height(&config);
+    let logical_width = 640u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    let seat = SeatId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: output,
+        tags: TagMask(1 << 0),
+    });
+    engine.apply_event(CompositorEvent::OutputViewTags {
+        output_id: output,
+        view_tags: vec![TagMask(1 << 1)],
+    });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("rivertile".to_string()),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: output,
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Terminal".to_string(),
+    });
+    engine.update_status_line("^bg(#ff0000)CPU 24%^d");
+
+    let frame = engine
+        .build_frame(output, logical_width, logical_height, &mut renderer)
+        .expect("frame should be built");
+
+    let scales = [
+        ScaleFactor::ONE,
+        ScaleFactor::from_120ths(150), // 1.25x
+        ScaleFactor::from_120ths(180), // 1.5x
+        ScaleFactor::from_integer(2),  // 2.0x
+    ];
+
+    let mut glyph_heights = Vec::new();
+    let tag1_bg = argb_le_bytes(config.theme.tag_focused.bg);
+    let tag2_bg = argb_le_bytes(config.theme.tag_occupied.bg);
+    let status_local_bg = argb_le_bytes(Color::rgb(0xff, 0x00, 0x00));
+
+    for scale in scales {
+        let phys_w = scale.scale_size(logical_width);
+        let phys_h = scale.scale_size(logical_height);
+        let pixels = renderer
+            .render_argb8888_scaled(&frame, &config, scale)
+            .expect("scaled render should succeed");
+        assert_eq!(pixels.len(), (phys_w * phys_h * 4) as usize);
+
+        // 1. 相邻 Tag 背景在物理像素上无缝隙且不重叠
+        let p_tag1 = scale.scale_rect(frame.tags[0].bounds);
+        let p_tag2 = scale.scale_rect(frame.tags[1].bounds);
+        assert_eq!(p_tag1.x + p_tag1.width as i32, p_tag2.x);
+        let seam_left_idx = ((p_tag1.x as u32 + p_tag1.width - 1) * 4) as usize;
+        let seam_right_idx = (p_tag2.x as u32 * 4) as usize;
+        assert_eq!(&pixels[seam_left_idx..seam_left_idx + 4], &tag1_bg);
+        assert_eq!(&pixels[seam_right_idx..seam_right_idx + 4], &tag2_bg);
+
+        // 2. Tag 1 字形在物理区域内存在且水平/垂直居中
+        let (min_gx, min_gy, max_gx, max_gy) = glyph_bounding_box_in_rect(
+            &pixels,
+            phys_w,
+            p_tag1.x as u32,
+            p_tag1.y as u32,
+            p_tag1.width,
+            p_tag1.height,
+            tag1_bg,
+        )
+        .expect("Tag 1 should contain rasterized glyph pixels");
+
+        let left_margin = min_gx - p_tag1.x as u32;
+        let right_margin = (p_tag1.x as u32 + p_tag1.width - 1) - max_gx;
+        let top_margin = min_gy - p_tag1.y as u32;
+        let bottom_margin = (p_tag1.y as u32 + p_tag1.height - 1) - max_gy;
+        let tolerance = (3.0 * scale.as_f32()).ceil() as u32;
+        assert!(
+            left_margin.abs_diff(right_margin) <= tolerance,
+            "scale {}: horizontal margins unbalanced ({left_margin} vs {right_margin})",
+            scale.as_f32()
+        );
+        assert!(
+            top_margin > 0 && bottom_margin > 0,
+            "scale {}: glyph should have top and bottom padding ({top_margin}, {bottom_margin})",
+            scale.as_f32()
+        );
+        glyph_heights.push(max_gy - min_gy + 1);
+
+        // 3. 右侧 StatusLine 贴齐物理右边界，局部背景正确填充
+        let status = frame.status.as_ref().expect("status should exist");
+        let p_status = scale.scale_rect(status.bounds);
+        assert_eq!(p_status.x + p_status.width as i32, phys_w as i32);
+        assert!(rect_has_pixel_matching(
+            &pixels,
+            phys_w,
+            p_status.x as u32,
+            p_status.y as u32,
+            p_status.width,
+            p_status.height,
+            |px| px == status_local_bg,
+        ));
+
+        // 4. 指针逻辑坐标命中不受物理倍增影响
+        for slot in &frame.tags {
+            let lx = slot.bounds.x + slot.bounds.width as i32 / 2;
+            let ly = slot.bounds.y + slot.bounds.height as i32 / 2;
+            assert_eq!(frame.hit_test(lx, ly), Some(BarHitTarget::Tag(slot.number)));
+        }
+        let t2 = TagNumber::new(2).expect("tag 2");
+        let tag2_bounds = frame.tags[1].bounds;
+        assert_eq!(
+            frame.hit_test(tag2_bounds.x, tag2_bounds.y),
+            Some(BarHitTarget::Tag(t2))
+        );
+    }
+
+    // 2.0x 光栅化字形高度应显著大于 1.0x（证明重算了物理字形大小）
+    assert!(
+        glyph_heights[3] as f32 >= glyph_heights[0] as f32 * 1.7,
+        "expected 2.0x glyph height ({}) >= 1.7x of 1.0x ({})",
+        glyph_heights[3],
+        glyph_heights[0]
+    );
+    assert!(
+        glyph_heights[2] > glyph_heights[0],
+        "expected 1.5x glyph height ({}) > 1.0x ({})",
+        glyph_heights[2],
+        glyph_heights[0]
+    );
+}
+
+#[test]
+fn renders_heterogeneous_multi_output_scales_independently_without_cross_talk() {
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let logical_height = renderer.bar_height(&config);
+
+    let out_main = OutputId(1);
+    let out_sub = OutputId(2);
+    let seat = SeatId(1);
+
+    let mut engine = BarEngine::new(config.clone());
+    for output_id in [out_main, out_sub] {
+        engine.apply_event(CompositorEvent::OutputAdded { output_id });
+        engine.apply_event(CompositorEvent::OutputFocusedTags {
+            output_id,
+            tags: TagMask(1 << 0),
+        });
+    }
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: out_main,
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Editor".to_string(),
+    });
+    engine.update_status_line("10:00");
+
+    let main_scale = ScaleFactor::from_120ths(180); // 主屏 1.5x
+    let sub_scale = ScaleFactor::ONE; // 副屏 1.0x
+
+    let main_frame = engine
+        .build_frame(out_main, 640, logical_height, &mut renderer)
+        .expect("main frame");
+    let sub_frame = engine
+        .build_frame(out_sub, 800, logical_height, &mut renderer)
+        .expect("sub frame");
+
+    let main_pixels_first = renderer
+        .render_argb8888_scaled(&main_frame, &config, main_scale)
+        .expect("main 1.5x render");
+    let sub_pixels = renderer
+        .render_argb8888_scaled(&sub_frame, &config, sub_scale)
+        .expect("sub 1.0x render");
+    let main_pixels_second = renderer
+        .render_argb8888_scaled(&main_frame, &config, main_scale)
+        .expect("main 1.5x re-render");
+
+    assert_eq!(
+        main_pixels_first.len(),
+        (960 * main_scale.scale_size(logical_height) * 4) as usize
+    );
+    assert_eq!(sub_pixels.len(), (800 * logical_height * 4) as usize);
+    assert_eq!(main_pixels_first, main_pixels_second);
+    assert_eq!(
+        &main_pixels_first[0..4],
+        &argb_le_bytes(config.theme.tag_focused.bg)
+    );
+    assert_eq!(
+        &sub_pixels[0..4],
+        &argb_le_bytes(config.theme.tag_unfocused.bg)
+    );
+}
+
+#[test]
+fn rejects_undersized_buffer_for_scaled_render() {
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let logical_height = renderer.bar_height(&config);
+    let logical_width = 100u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    let frame = engine
+        .build_frame(output, logical_width, logical_height, &mut renderer)
+        .expect("frame");
+
+    let scale_2x = ScaleFactor::from_integer(2);
+    let mut logical_only_buf = vec![0u8; (logical_width * logical_height * 4) as usize];
+    assert!(matches!(
+        renderer.render_into_argb8888_scaled(&frame, &config, scale_2x, &mut logical_only_buf),
+        Err(weir::error::WeirError::BufferTooSmall {
+            expected,
+            actual,
+        }) if expected == (200 * (logical_height * 2) * 4) as usize
+            && actual == (logical_width * logical_height * 4) as usize
+    ));
 }
