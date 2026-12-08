@@ -161,9 +161,65 @@ impl Default for ThemeConfig {
     }
 }
 
-/// `Weir` 运行时配置（Ticket 01 阶段提供零配置默认值）。
+/// **Bar** 在 **Output** 上的停靠位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BarPosition {
+    /// 停靠在屏幕顶部（默认）。
+    #[default]
+    Top,
+    /// 停靠在屏幕底部。
+    Bottom,
+}
+
+/// **Bar** 外边距配置（对应 `zwlr_layer_surface_v1::set_margin` 逻辑像素）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BarMargin {
+    /// 顶部外边距。
+    pub top: u32,
+    /// 右侧外边距。
+    pub right: u32,
+    /// 底部外边距。
+    pub bottom: u32,
+    /// 左侧外边距。
+    pub left: u32,
+}
+
+/// 各区块显隐开关配置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SectionsConfig {
+    /// 是否显示 **Tag** 区块。
+    pub tags: bool,
+    /// 是否显示 **Layout** 区块。
+    pub layout: bool,
+    /// 是否显示 **Mode** 区块。
+    pub mode: bool,
+    /// 是否显示焦点窗口标题区块。
+    pub title: bool,
+    /// 是否显示 **StatusLine** 区块。
+    pub status: bool,
+}
+
+impl Default for SectionsConfig {
+    fn default() -> Self {
+        Self {
+            tags: true,
+            layout: true,
+            mode: true,
+            title: true,
+            status: true,
+        }
+    }
+}
+
+/// `Weir` 运行时配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarConfig {
+    /// **Bar** 停靠边缘（顶部或底部）。
+    pub position: BarPosition,
+    /// 显式指定的 **Bar** 逻辑高度（`None` 时根据字体度量与上下内边距自动推导）。
+    pub height: Option<u32>,
+    /// **Bar** 外边距（逻辑像素）。
+    pub margin: BarMargin,
     /// 主字体族名称（`None` 时回退到系统默认无衬线/等宽字体）。
     pub font_family: Option<String>,
     /// 主字体逻辑字号（单位 px）。
@@ -176,6 +232,10 @@ pub struct BarConfig {
     pub section_padding_x: u32,
     /// 默认展示的 **Tag** 标签列表（默认 1–9）。
     pub tag_labels: Vec<String>,
+    /// 是否隐藏空闲的默认 **Tag**。
+    pub hide_empty_tags: bool,
+    /// 各区块显隐开关。
+    pub sections: SectionsConfig,
     /// 主题配色。
     pub theme: ThemeConfig,
 }
@@ -183,12 +243,17 @@ pub struct BarConfig {
 impl Default for BarConfig {
     fn default() -> Self {
         Self {
+            position: BarPosition::Top,
+            height: None,
+            margin: BarMargin::default(),
             font_family: None,
             font_size: 14.0,
             vertical_padding: 4,
             tag_padding_x: 8,
             section_padding_x: 10,
             tag_labels: (1..=9).map(|n| n.to_string()).collect(),
+            hide_empty_tags: false,
+            sections: SectionsConfig::default(),
             theme: ThemeConfig::default(),
         }
     }

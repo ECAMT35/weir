@@ -130,3 +130,119 @@ fn isolates_outputs_and_handles_layout_clear_and_output_removal() {
     assert!(engine.build_frame(out_a, 800, 24, &mut measurer).is_none());
     assert!(engine.build_frame(out_b, 800, 24, &mut measurer).is_some());
 }
+
+#[test]
+fn hides_empty_default_tags_and_appends_active_high_tags_10_to_32() {
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let output = OutputId(1);
+
+    // 场景 A：默认 9 个 Tag，关闭 hide_empty_tags，高位 Tag 10（聚焦）与 Tag 32（紧急）自动追加
+    let mut engine = BarEngine::new(BarConfig::default());
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: output,
+        tags: TagMask(1 << 9), // Tag 10
+    });
+    engine.apply_event(CompositorEvent::OutputViewTags {
+        output_id: output,
+        view_tags: vec![TagMask(1 << 11)], // Tag 12 占用
+    });
+    engine.apply_event(CompositorEvent::OutputUrgentTags {
+        output_id: output,
+        tags: TagMask(1 << 31), // Tag 32 紧急
+    });
+
+    let frame = engine
+        .build_frame(output, 1280, 26, &mut measurer)
+        .expect("frame should exist");
+    let numbers: Vec<u8> = frame.tags.iter().map(|t| t.number.get()).collect();
+    assert_eq!(numbers, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 32]);
+    assert_eq!(frame.tags[9].label, "10");
+    assert_eq!(frame.tags[9].state, TagVisualState::Focused);
+    assert_eq!(frame.tags[10].label, "12");
+    assert_eq!(frame.tags[10].state, TagVisualState::Occupied);
+    assert_eq!(frame.tags[11].label, "32");
+    assert_eq!(frame.tags[11].state, TagVisualState::Urgent);
+
+    // 场景 B：自定义 4 个 Tag 图标并开启 hide_empty_tags，仅显示激活的默认 Tag 与高位 Tag
+    let custom_cfg = BarConfig {
+        tag_labels: vec![
+            "󰣇".to_string(),
+            "󰈹".to_string(),
+            "".to_string(),
+            "".to_string(),
+        ],
+        hide_empty_tags: true,
+        ..BarConfig::default()
+    };
+    engine.update_config(custom_cfg);
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: output,
+        tags: TagMask(1 << 1), // Tag 2
+    });
+    engine.apply_event(CompositorEvent::OutputViewTags {
+        output_id: output,
+        view_tags: vec![TagMask(1 << 4), TagMask(1 << 11)], // Tag 5（高于自定义数量4）与 Tag 12
+    });
+    engine.apply_event(CompositorEvent::OutputUrgentTags {
+        output_id: output,
+        tags: TagMask(1 << 31), // Tag 32
+    });
+
+    let filtered = engine
+        .build_frame(output, 1280, 26, &mut measurer)
+        .expect("filtered frame should exist");
+    let filtered_summary: Vec<(u8, String, TagVisualState)> = filtered
+        .tags
+        .iter()
+        .map(|t| (t.number.get(), t.label.clone(), t.state))
+        .collect();
+    assert_eq!(
+        filtered_summary,
+        vec![
+            (2, "󰈹".to_string(), TagVisualState::Focused),
+            (5, "5".to_string(), TagVisualState::Occupied),
+            (12, "12".to_string(), TagVisualState::Occupied),
+            (32, "32".to_string(), TagVisualState::Urgent),
+        ]
+    );
+}
+
+#[test]
+fn toggles_sections_and_applies_hot_reloaded_config() {
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let output = OutputId(1);
+    let mut cfg = BarConfig::default();
+    cfg.sections.layout = false;
+    cfg.sections.tags = false;
+
+    let mut engine = BarEngine::new(cfg);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("rivertile".to_string()),
+    });
+
+    let hidden = engine
+        .build_frame(output, 800, 24, &mut measurer)
+        .expect("frame should exist");
+    assert!(hidden.tags.is_empty());
+    assert!(hidden.layout.is_none());
+
+    // 热重载恢复区块显隐
+    let restored = BarConfig {
+        tag_labels: vec!["A".to_string(), "B".to_string()],
+        ..BarConfig::default()
+    };
+    engine.update_config(restored);
+
+    let shown = engine
+        .build_frame(output, 800, 24, &mut measurer)
+        .expect("frame should exist");
+    assert_eq!(shown.tags.len(), 2);
+    assert_eq!(shown.tags[0].label, "A");
+    assert_eq!(
+        shown.layout.as_ref().map(|l| l.text.as_str()),
+        Some("rivertile")
+    );
+}

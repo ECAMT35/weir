@@ -1,0 +1,322 @@
+//! 运行时 TOML 配置加载、默认值合并与语义校验。
+
+use std::ffi::OsStr;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::error::WeirError;
+use crate::model::{
+    BarConfig, BarMargin, BarPosition, Color, SectionsConfig, StylePair, ThemeConfig,
+};
+
+const CONFIG_DIR_NAME: &str = "weir";
+const CONFIG_FILE_NAME: &str = "config.toml";
+
+/// 解析 `#rrggbb` 或 `#rrggbbaa` 十六进制颜色字符串。
+pub fn parse_hex_color(input: &str) -> Result<Color, WeirError> {
+    let hex = input
+        .strip_prefix('#')
+        .ok_or_else(|| WeirError::ConfigValidation(format!("颜色值 '{input}' 必须以 '#' 开头")))?;
+
+    let parse_byte = |slice: &str| -> Result<u8, WeirError> {
+        u8::from_str_radix(slice, 16).map_err(|_| {
+            WeirError::ConfigValidation(format!("颜色值 '{input}' 包含无效十六进制字符"))
+        })
+    };
+
+    match hex.len() {
+        6 => Ok(Color::rgb(
+            parse_byte(&hex[0..2])?,
+            parse_byte(&hex[2..4])?,
+            parse_byte(&hex[4..6])?,
+        )),
+        8 => Ok(Color::rgba(
+            parse_byte(&hex[0..2])?,
+            parse_byte(&hex[2..4])?,
+            parse_byte(&hex[4..6])?,
+            parse_byte(&hex[6..8])?,
+        )),
+        _ => Err(WeirError::ConfigValidation(format!(
+            "颜色值 '{input}' 长度无效，应为 #rrggbb 或 #rrggbbaa"
+        ))),
+    }
+}
+
+/// 从 TOML 文本解析配置并与默认值合并校验。
+pub fn parse_config_str(toml_str: &str) -> Result<BarConfig, WeirError> {
+    parse_config_str_with_path(toml_str, None)
+}
+
+fn parse_config_str_with_path(toml_str: &str, path: Option<&Path>) -> Result<BarConfig, WeirError> {
+    let raw: RawBarConfig = toml::from_str(toml_str).map_err(|err| WeirError::ConfigParse {
+        path: path.map(Path::to_path_buf),
+        message: err.to_string(),
+    })?;
+
+    merge_and_validate(raw)
+}
+
+/// 根据标准 XDG 环境变量解析默认配置文件路径（`$XDG_CONFIG_HOME/weir/config.toml`）。
+#[must_use]
+pub fn default_config_path() -> Option<PathBuf> {
+    resolve_default_config_path_with(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// 使用显式传入的环境变量解析默认配置文件路径（便于无副作用单元测试）。
+#[must_use]
+pub fn resolve_default_config_path_with(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let base = match xdg_config_home.filter(|v| !v.is_empty()) {
+        Some(xdg) => PathBuf::from(xdg),
+        None => {
+            let home_dir = home.filter(|v| !v.is_empty())?;
+            PathBuf::from(home_dir).join(".config")
+        }
+    };
+    Some(base.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+}
+
+/// 加载运行时配置：显式路径必须存在，默认路径不存在时静默回退默认值。
+pub fn load_config(explicit_path: Option<&Path>) -> Result<BarConfig, WeirError> {
+    load_config_with_env(
+        explicit_path,
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// 使用显式传入环境变量加载运行时配置（便于无副作用集成测试）。
+pub fn load_config_with_env(
+    explicit_path: Option<&Path>,
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<BarConfig, WeirError> {
+    if let Some(path) = explicit_path {
+        let content = fs::read_to_string(path).map_err(|source| WeirError::ConfigRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        return parse_config_str_with_path(&content, Some(path));
+    }
+
+    let Some(default_path) = resolve_default_config_path_with(xdg_config_home, home) else {
+        return Ok(BarConfig::default());
+    };
+
+    match fs::read_to_string(&default_path) {
+        Ok(content) => parse_config_str_with_path(&content, Some(&default_path)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(BarConfig::default()),
+        Err(source) => Err(WeirError::ConfigRead {
+            path: default_path,
+            source,
+        }),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBarConfig {
+    position: Option<RawBarPosition>,
+    height: Option<u32>,
+    margin: Option<RawBarMargin>,
+    font_family: Option<String>,
+    font_size: Option<f32>,
+    vertical_padding: Option<u32>,
+    tag_padding_x: Option<u32>,
+    section_padding_x: Option<u32>,
+    tag_labels: Option<Vec<String>>,
+    hide_empty_tags: Option<bool>,
+    sections: Option<RawSectionsConfig>,
+    theme: Option<RawThemeConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RawBarPosition {
+    Top,
+    Bottom,
+}
+
+impl From<RawBarPosition> for BarPosition {
+    fn from(value: RawBarPosition) -> Self {
+        match value {
+            RawBarPosition::Top => Self::Top,
+            RawBarPosition::Bottom => Self::Bottom,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBarMargin {
+    top: Option<u32>,
+    right: Option<u32>,
+    bottom: Option<u32>,
+    left: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawSectionsConfig {
+    tags: Option<bool>,
+    layout: Option<bool>,
+    mode: Option<bool>,
+    title: Option<bool>,
+    status: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStylePair {
+    fg: Option<String>,
+    bg: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawThemeConfig {
+    bar_bg: Option<String>,
+    bar_fg: Option<String>,
+    tag_focused: Option<RawStylePair>,
+    tag_occupied: Option<RawStylePair>,
+    tag_urgent: Option<RawStylePair>,
+    tag_empty: Option<RawStylePair>,
+}
+
+fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
+    let mut cfg = BarConfig::default();
+
+    if let Some(position) = raw.position {
+        cfg.position = position.into();
+    }
+
+    if let Some(height) = raw.height {
+        if height == 0 {
+            return Err(WeirError::ConfigValidation(
+                "height 必须大于 0（若需自动推导高度请省略该字段）".to_string(),
+            ));
+        }
+        cfg.height = Some(height);
+    }
+
+    if let Some(margin) = raw.margin {
+        cfg.margin = BarMargin {
+            top: validate_margin("margin.top", margin.top.unwrap_or(0))?,
+            right: validate_margin("margin.right", margin.right.unwrap_or(0))?,
+            bottom: validate_margin("margin.bottom", margin.bottom.unwrap_or(0))?,
+            left: validate_margin("margin.left", margin.left.unwrap_or(0))?,
+        };
+    }
+
+    if let Some(font_family) = raw.font_family {
+        if font_family.trim().is_empty() {
+            return Err(WeirError::ConfigValidation(
+                "font_family 不能为空字符串（若使用系统默认字体请省略该字段）".to_string(),
+            ));
+        }
+        cfg.font_family = Some(font_family);
+    }
+
+    if let Some(font_size) = raw.font_size {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return Err(WeirError::ConfigValidation(format!(
+                "font_size 必须为大于 0 的有限浮点数，实际为 {font_size}"
+            )));
+        }
+        cfg.font_size = font_size;
+    }
+
+    if let Some(vertical_padding) = raw.vertical_padding {
+        cfg.vertical_padding = vertical_padding;
+    }
+    if let Some(tag_padding_x) = raw.tag_padding_x {
+        cfg.tag_padding_x = tag_padding_x;
+    }
+    if let Some(section_padding_x) = raw.section_padding_x {
+        cfg.section_padding_x = section_padding_x;
+    }
+
+    if let Some(tag_labels) = raw.tag_labels {
+        if tag_labels.is_empty() || tag_labels.len() > 32 {
+            return Err(WeirError::ConfigValidation(format!(
+                "tag_labels 数量必须在 1–32 之间，实际为 {}",
+                tag_labels.len()
+            )));
+        }
+        if tag_labels.iter().any(|label| label.is_empty()) {
+            return Err(WeirError::ConfigValidation(
+                "tag_labels 中的标签文本不能为空字符串".to_string(),
+            ));
+        }
+        cfg.tag_labels = tag_labels;
+    }
+
+    if let Some(hide_empty_tags) = raw.hide_empty_tags {
+        cfg.hide_empty_tags = hide_empty_tags;
+    }
+
+    if let Some(sections) = raw.sections {
+        cfg.sections = SectionsConfig {
+            tags: sections.tags.unwrap_or(cfg.sections.tags),
+            layout: sections.layout.unwrap_or(cfg.sections.layout),
+            mode: sections.mode.unwrap_or(cfg.sections.mode),
+            title: sections.title.unwrap_or(cfg.sections.title),
+            status: sections.status.unwrap_or(cfg.sections.status),
+        };
+    }
+
+    if let Some(theme) = raw.theme {
+        cfg.theme = merge_theme(cfg.theme, theme)?;
+    }
+
+    Ok(cfg)
+}
+
+fn validate_margin(field: &str, value: u32) -> Result<u32, WeirError> {
+    if i32::try_from(value).is_err() {
+        return Err(WeirError::ConfigValidation(format!(
+            "{field} 超出 Wayland i32 有效范围: {value}"
+        )));
+    }
+    Ok(value)
+}
+
+fn merge_theme(mut base: ThemeConfig, raw: RawThemeConfig) -> Result<ThemeConfig, WeirError> {
+    if let Some(bar_bg) = raw.bar_bg.as_deref() {
+        base.bar_bg = parse_hex_color(bar_bg)?;
+    }
+    if let Some(bar_fg) = raw.bar_fg.as_deref() {
+        base.bar_fg = parse_hex_color(bar_fg)?;
+    }
+    if let Some(pair) = raw.tag_focused {
+        base.tag_focused = merge_style_pair(base.tag_focused, pair)?;
+    }
+    if let Some(pair) = raw.tag_occupied {
+        base.tag_occupied = merge_style_pair(base.tag_occupied, pair)?;
+    }
+    if let Some(pair) = raw.tag_urgent {
+        base.tag_urgent = merge_style_pair(base.tag_urgent, pair)?;
+    }
+    if let Some(pair) = raw.tag_empty {
+        base.tag_empty = merge_style_pair(base.tag_empty, pair)?;
+    }
+    Ok(base)
+}
+
+fn merge_style_pair(mut base: StylePair, raw: RawStylePair) -> Result<StylePair, WeirError> {
+    if let Some(fg) = raw.fg.as_deref() {
+        base.fg = parse_hex_color(fg)?;
+    }
+    if let Some(bg) = raw.bg.as_deref() {
+        base.bg = parse_hex_color(bg)?;
+    }
+    Ok(base)
+}

@@ -1,7 +1,9 @@
 //! Wayland 运行时：`calloop` 单线程事件循环 + `smithay-client-toolkit` + `river-classic` 协议接入。
 
 use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
 
+use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, LoopSignal};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
@@ -16,21 +18,22 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use smithay_client_toolkit::shm::slot::{Buffer, SlotPool};
 use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, dispatch2::Dispatch2};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
 use wayland_client::{Connection, QueueHandle};
 
+use crate::config;
 use crate::engine::BarEngine;
 use crate::error::WeirError;
-use crate::model::{BarConfig, BarFrame, CompositorEvent, OutputId, TagMask};
+use crate::model::{BarConfig, BarFrame, BarPosition, CompositorEvent, OutputId, TagMask};
 use crate::protocol::river_status::zriver_output_status_v1::{self, ZriverOutputStatusV1};
 use crate::protocol::river_status::zriver_status_manager_v1::{self, ZriverStatusManagerV1};
 use crate::render::BarRenderer;
 
-/// 启动 `Weir` Wayland 状态栏主循环（零配置默认值）。
-pub(crate) fn run_default() -> Result<(), WeirError> {
-    let config = BarConfig::default();
+/// 启动 `Weir` Wayland 状态栏主循环。
+pub(crate) fn run_with_config_path(config_path: Option<PathBuf>) -> Result<(), WeirError> {
+    let config = config::load_config(config_path.as_deref())?;
     let conn = Connection::connect_to_env()
         .map_err(|err| WeirError::Wayland(format!("连接 Wayland 显示服务器失败: {err}")))?;
 
@@ -60,6 +63,17 @@ pub(crate) fn run_default() -> Result<(), WeirError> {
         .insert(event_loop.handle())
         .map_err(|err| WeirError::Wayland(format!("挂载 Wayland 事件源失败: {err}")))?;
 
+    let sighup_source = Signals::new(&[Signal::SIGHUP])
+        .map_err(|err| WeirError::Wayland(format!("注册 SIGHUP 信号源失败: {err}")))?;
+    event_loop
+        .handle()
+        .insert_source(sighup_source, |event, _, app| {
+            if event.signal() == Signal::SIGHUP {
+                app.reload_config();
+            }
+        })
+        .map_err(|err| WeirError::Wayland(format!("挂载 SIGHUP 事件源失败: {err}")))?;
+
     let mut app = WeirApp {
         conn,
         loop_signal,
@@ -69,6 +83,7 @@ pub(crate) fn run_default() -> Result<(), WeirError> {
         layer_shell,
         shm,
         river_status_manager,
+        config_path,
         engine: BarEngine::new(config),
         renderer: BarRenderer::new(),
         active_bar: None,
@@ -183,6 +198,7 @@ struct WeirApp {
     layer_shell: LayerShell,
     shm: Shm,
     river_status_manager: ZriverStatusManagerV1,
+    config_path: Option<PathBuf>,
     engine: BarEngine,
     renderer: BarRenderer,
     active_bar: Option<ActiveBar>,
@@ -233,11 +249,8 @@ impl WeirApp {
             Some("weir"),
             Some(output),
         );
-        layer.set_anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT);
-        layer.set_size(0, bar_height);
-        layer.set_exclusive_zone(i32::try_from(bar_height).unwrap_or(i32::MAX));
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.commit();
+        apply_layer_geometry(&layer, self.engine.config(), bar_height);
 
         info!(
             output_id = output_id.0,
@@ -258,6 +271,24 @@ impl WeirApp {
         });
     }
 
+    fn reload_config(&mut self) {
+        if let Err(err) = reload_engine_config(&mut self.engine, self.config_path.as_deref()) {
+            error!("SIGHUP 重载配置失败，保留旧配置继续运行: {err}");
+            return;
+        }
+
+        let new_height = self.renderer.bar_height(self.engine.config()).max(1);
+        if let Some(bar) = self.active_bar.as_mut() {
+            apply_layer_geometry(&bar.layer, self.engine.config(), new_height);
+            bar.height = new_height;
+            bar.dirty = true;
+            if let Err(err) = self.conn.flush() {
+                warn!("SIGHUP 重载后刷新 Wayland 请求队列失败: {err}");
+            }
+        }
+        info!(new_height, "已通过 SIGHUP 热重载配置并刷新 Bar");
+    }
+
     fn redraw_if_dirty(&mut self) {
         if let Some(bar) = self.active_bar.as_mut() {
             bar.present(&self.engine, &mut self.renderer, &self.conn);
@@ -272,6 +303,33 @@ impl WeirApp {
             debug!(output_id = bar.output_id.0, "已卸载 Bar");
         }
     }
+}
+
+/// 重新加载配置并更新 `BarEngine`；若加载或校验失败，保持原配置不变。
+pub(crate) fn reload_engine_config(
+    engine: &mut BarEngine,
+    config_path: Option<&Path>,
+) -> Result<(), WeirError> {
+    let new_config = config::load_config(config_path)?;
+    engine.update_config(new_config);
+    Ok(())
+}
+
+fn apply_layer_geometry(layer: &LayerSurface, config: &BarConfig, bar_height: u32) {
+    let anchor = match config.position {
+        BarPosition::Top => Anchor::TOP | Anchor::LEFT | Anchor::RIGHT,
+        BarPosition::Bottom => Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+    };
+    layer.set_anchor(anchor);
+    layer.set_size(0, bar_height);
+    layer.set_exclusive_zone(i32::try_from(bar_height).unwrap_or(i32::MAX));
+    layer.set_margin(
+        i32::try_from(config.margin.top).unwrap_or(i32::MAX),
+        i32::try_from(config.margin.right).unwrap_or(i32::MAX),
+        i32::try_from(config.margin.bottom).unwrap_or(i32::MAX),
+        i32::try_from(config.margin.left).unwrap_or(i32::MAX),
+    );
+    layer.commit();
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -495,3 +553,44 @@ impl ProvidesRegistryState for WeirApp {
 
 delegate_registry!(WeirApp);
 delegate_dispatch2!(WeirApp);
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use crate::model::BarPosition;
+
+    #[test]
+    fn reload_engine_config_updates_valid_and_preserves_old_on_invalid() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("weir-reload-test-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("config.toml");
+
+        fs::write(&path, "position = \"bottom\"\nheight = 32\n").expect("write valid");
+        let initial = config::load_config(Some(&path)).expect("load initial");
+        let mut engine = BarEngine::new(initial.clone());
+        assert_eq!(engine.config().position, BarPosition::Bottom);
+        assert_eq!(engine.config().height, Some(32));
+
+        // 写入合法新配置并触发重载
+        fs::write(&path, "position = \"top\"\nheight = 40\n").expect("write updated");
+        reload_engine_config(&mut engine, Some(&path)).expect("valid reload should succeed");
+        assert_eq!(engine.config().position, BarPosition::Top);
+        assert_eq!(engine.config().height, Some(40));
+
+        // 写入非法新配置并触发重载：应返回 Err 且保留上一次合法配置
+        let before_invalid = engine.config().clone();
+        fs::write(&path, "height = 0\n").expect("write invalid");
+        assert!(reload_engine_config(&mut engine, Some(&path)).is_err());
+        assert_eq!(engine.config(), &before_invalid);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

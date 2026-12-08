@@ -37,8 +37,11 @@ impl BarRenderer {
         }
     }
 
-    /// 根据主字体行高与上下边距计算 **Bar** 逻辑高度（单位 px）。
+    /// 根据配置显式高度或主字体行高与上下边距计算 **Bar** 逻辑高度（单位 px）。
     pub fn bar_height(&mut self, config: &BarConfig) -> u32 {
+        if let Some(explicit_height) = config.height {
+            return explicit_height.max(1);
+        }
         let line_height = self.primary_line_height(config);
         let text_height = line_height.ceil().max(config.font_size.ceil()) as u32;
         text_height.saturating_add(config.vertical_padding.saturating_mul(2))

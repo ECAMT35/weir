@@ -171,3 +171,15 @@ fn rejects_invalid_surface_size_and_undersized_target_buffer() {
         Err(weir::error::WeirError::BufferTooSmall { .. })
     ));
 }
+
+#[test]
+fn respects_explicit_bar_height_over_font_metrics() {
+    let mut renderer = BarRenderer::new();
+    let config = BarConfig {
+        height: Some(42),
+        font_size: 12.0,
+        vertical_padding: 2,
+        ..BarConfig::default()
+    };
+    assert_eq!(renderer.bar_height(&config), 42);
+}

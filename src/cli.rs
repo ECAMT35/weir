@@ -1,0 +1,26 @@
+//! `Weir` 命令行参数定义。
+
+use std::path::PathBuf;
+
+use clap::Parser;
+
+/// 面向 `river-classic` 的极简、低占用 Wayland 状态栏。
+#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[command(
+    name = "weir",
+    version,
+    about = "面向 river-classic 的极简 Wayland 状态栏"
+)]
+pub struct CliArgs {
+    /// 指定 TOML 配置文件路径（默认读取 `$XDG_CONFIG_HOME/weir/config.toml`）。
+    #[arg(short, long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// 在不连接 Wayland 的情况下校验配置并退出。
+    #[arg(long)]
+    pub check_config: bool,
+
+    /// 输出 `debug` 级别诊断日志到 `stderr`。
+    #[arg(short, long)]
+    pub verbose: bool,
+}

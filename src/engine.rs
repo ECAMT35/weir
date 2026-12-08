@@ -45,6 +45,11 @@ impl BarEngine {
         &self.config
     }
 
+    /// 替换当前生效配置（用于运行时热重载）。
+    pub fn update_config(&mut self, config: BarConfig) {
+        self.config = config;
+    }
+
     /// 归约一条来自合成器的状态事件。
     pub fn apply_event(&mut self, event: CompositorEvent) {
         match event {
@@ -83,48 +88,69 @@ impl BarEngine {
     ) -> Option<BarFrame> {
         let state = self.outputs.get(&output_id)?;
         let mut cursor_x = 0u32;
-        let mut tags = Vec::with_capacity(self.config.tag_labels.len());
+        let mut tags = Vec::new();
 
-        for (idx, label) in self.config.tag_labels.iter().enumerate() {
-            let Some(number) = u8::try_from(idx + 1).ok().and_then(TagNumber::new) else {
-                break;
-            };
+        if self.config.sections.tags {
+            for (idx, label) in self.config.tag_labels.iter().enumerate() {
+                let Some(number) = u8::try_from(idx + 1).ok().and_then(TagNumber::new) else {
+                    break;
+                };
+                let visual_state = resolve_tag_state(state, number);
+                if self.config.hide_empty_tags && visual_state == TagVisualState::Empty {
+                    continue;
+                }
+                tags.push(self.build_tag_slot(
+                    number,
+                    label.clone(),
+                    visual_state,
+                    &mut cursor_x,
+                    (width, height),
+                    measurer,
+                ));
+            }
 
-            let text_width = measurer.measure_text_width(label, &self.config);
-            let bounds = allocate_section_bounds(
-                &mut cursor_x,
-                width,
-                height,
-                text_width,
-                self.config.tag_padding_x,
-            );
-
-            tags.push(TagSlot {
-                number,
-                label: label.clone(),
-                state: resolve_tag_state(state, number),
-                bounds,
-            });
+            let high_start = self.config.tag_labels.len().saturating_add(1);
+            for raw_num in high_start..=32 {
+                let Some(number) = u8::try_from(raw_num).ok().and_then(TagNumber::new) else {
+                    break;
+                };
+                let visual_state = resolve_tag_state(state, number);
+                if visual_state == TagVisualState::Empty {
+                    continue;
+                }
+                tags.push(self.build_tag_slot(
+                    number,
+                    raw_num.to_string(),
+                    visual_state,
+                    &mut cursor_x,
+                    (width, height),
+                    measurer,
+                ));
+            }
         }
 
-        let layout = state
-            .layout_name
-            .as_deref()
-            .filter(|name| !name.is_empty())
-            .map(|name| {
-                let text_width = measurer.measure_text_width(name, &self.config);
-                let bounds = allocate_section_bounds(
-                    &mut cursor_x,
-                    width,
-                    height,
-                    text_width,
-                    self.config.section_padding_x,
-                );
-                LayoutSection {
-                    text: name.to_string(),
-                    bounds,
-                }
-            });
+        let layout = if self.config.sections.layout {
+            state
+                .layout_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .map(|name| {
+                    let text_width = measurer.measure_text_width(name, &self.config);
+                    let bounds = allocate_section_bounds(
+                        &mut cursor_x,
+                        width,
+                        height,
+                        text_width,
+                        self.config.section_padding_x,
+                    );
+                    LayoutSection {
+                        text: name.to_string(),
+                        bounds,
+                    }
+                })
+        } else {
+            None
+        };
 
         Some(BarFrame {
             output_id,
@@ -133,6 +159,32 @@ impl BarEngine {
             tags,
             layout,
         })
+    }
+
+    fn build_tag_slot(
+        &self,
+        number: TagNumber,
+        label: String,
+        state: TagVisualState,
+        cursor_x: &mut u32,
+        bar_size: (u32, u32),
+        measurer: &mut dyn TextMeasurer,
+    ) -> TagSlot {
+        let (total_width, height) = bar_size;
+        let text_width = measurer.measure_text_width(&label, &self.config);
+        let bounds = allocate_section_bounds(
+            cursor_x,
+            total_width,
+            height,
+            text_width,
+            self.config.tag_padding_x,
+        );
+        TagSlot {
+            number,
+            label,
+            state,
+            bounds,
+        }
     }
 }
 
