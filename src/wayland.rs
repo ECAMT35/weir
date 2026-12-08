@@ -39,11 +39,7 @@ fn resolve_effective_fifo<'a>(
     config_fifo: Option<&'a Path>,
 ) -> Result<Option<&'a Path>, WeirError> {
     if let Some(path) = cli_fifo {
-        if path.to_string_lossy().trim().is_empty() {
-            return Err(WeirError::ConfigValidation(
-                "--fifo 路径不能为空字符串".to_string(),
-            ));
-        }
+        config::validate_fifo_path(path)?;
         return Ok(Some(path));
     }
     Ok(config_fifo)

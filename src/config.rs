@@ -274,12 +274,9 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
     }
 
     if let Some(fifo) = raw.fifo {
-        if fifo.trim().is_empty() {
-            return Err(WeirError::ConfigValidation(
-                "fifo 路径不能为空字符串（若使用 stdin 请省略该字段）".to_string(),
-            ));
-        }
-        cfg.fifo = Some(PathBuf::from(fifo));
+        let fifo_path = PathBuf::from(fifo);
+        validate_fifo_path(&fifo_path)?;
+        cfg.fifo = Some(fifo_path);
     }
 
     if let Some(status_eof) = raw.status_eof {
@@ -301,6 +298,16 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
     }
 
     Ok(cfg)
+}
+
+/// 校验非空 FIFO 路径（供 TOML 配置解析与 CLI `--fifo` 覆写共用）。
+pub(crate) fn validate_fifo_path(path: &Path) -> Result<(), WeirError> {
+    if path.to_string_lossy().trim().is_empty() {
+        return Err(WeirError::ConfigValidation(
+            "fifo 路径不能为空字符串（若使用 stdin 请省略该字段）".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_margin(field: &str, value: u32) -> Result<u32, WeirError> {

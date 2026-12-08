@@ -5,8 +5,10 @@ use std::io::{self, ErrorKind, IsTerminal, Read};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsFd;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use calloop::generic::Generic;
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken};
 use rustix::fs::{FileType, Mode as FsMode, OFlags, fcntl_getfl, fcntl_setfl, fstat, open};
 use tracing::{debug, warn};
@@ -18,8 +20,9 @@ pub const DEFAULT_MAX_LINE_BYTES: usize = 64 * 1024;
 
 const READ_CHUNK_BYTES: usize = 4096;
 const MAX_READS_PER_WAKEUP: usize = 16;
+const FIFO_REOPEN_RETRY_DELAY: Duration = Duration::from_millis(200);
 
-/// 逐字节增量拼装完整换行符分隔行的无状态流解码器。
+/// 逐字节增量拼装完整换行符分隔行的流解码器。
 #[derive(Debug)]
 pub struct StatusLineDecoder {
     pending: Vec<u8>,
@@ -51,16 +54,16 @@ impl StatusLineDecoder {
     }
 
     /// 喂入一段新读取到的原始字节，每遇完整 `\n` 触发一次回调（剥离可选 `\r`）。
-    pub fn feed_bytes(&mut self, mut chunk: &[u8], mut on_line: impl FnMut(&str)) {
-        while !chunk.is_empty() {
-            match chunk.iter().position(|&b| b == b'\n') {
+    pub fn feed_bytes(&mut self, mut bytes: &[u8], mut on_line: impl FnMut(&str)) {
+        while !bytes.is_empty() {
+            match bytes.iter().position(|&b| b == b'\n') {
                 Some(nl_idx) => {
-                    let segment = &chunk[..nl_idx];
+                    let line_bytes = &bytes[..nl_idx];
                     if !self.discarding_overlong {
                         let remaining = self.max_line_bytes.saturating_sub(self.pending.len());
-                        let take_len = segment.len().min(remaining);
-                        self.pending.extend_from_slice(&segment[..take_len]);
-                        if segment.len() <= remaining && self.pending.last() == Some(&b'\r') {
+                        let take_len = line_bytes.len().min(remaining);
+                        self.pending.extend_from_slice(&line_bytes[..take_len]);
+                        if line_bytes.len() <= remaining && self.pending.last() == Some(&b'\r') {
                             self.pending.pop();
                         }
                     }
@@ -68,15 +71,15 @@ impl StatusLineDecoder {
                     on_line(&line);
                     self.pending.clear();
                     self.discarding_overlong = false;
-                    chunk = &chunk[nl_idx + 1..];
+                    bytes = &bytes[nl_idx + 1..];
                 }
                 None => {
                     if !self.discarding_overlong {
                         let remaining = self.max_line_bytes.saturating_sub(self.pending.len());
-                        if chunk.len() <= remaining {
-                            self.pending.extend_from_slice(chunk);
+                        if bytes.len() <= remaining {
+                            self.pending.extend_from_slice(bytes);
                         } else {
-                            self.pending.extend_from_slice(&chunk[..remaining]);
+                            self.pending.extend_from_slice(&bytes[..remaining]);
                             self.discarding_overlong = true;
                         }
                     }
@@ -122,6 +125,7 @@ struct ActiveSource {
 pub struct StatusInputController<T: 'static> {
     loop_handle: LoopHandle<'static, T>,
     active: Option<ActiveSource>,
+    retry_timer_token: Option<RegistrationToken>,
     generation: u64,
     stdin_eof_reached: bool,
 }
@@ -133,6 +137,7 @@ impl<T: StatusInputTarget> StatusInputController<T> {
         Self {
             loop_handle,
             active: None,
+            retry_timer_token: None,
             generation: 0,
             stdin_eof_reached: false,
         }
@@ -159,12 +164,15 @@ impl<T: StatusInputTarget> StatusInputController<T> {
         if let Some(active) = self.active.take() {
             self.loop_handle.remove(active.token);
         }
+        if let Some(timer_token) = self.retry_timer_token.take() {
+            self.loop_handle.remove(timer_token);
+        }
     }
 
-    /// 挂载指定路径的命名管道（FIFO），在写端关闭后自动重新打开等待新写入。
+    /// 挂载指定路径的命名管道（FIFO），先校验并打开目标管道再替换旧事件源。
     pub fn attach_fifo(&mut self, path: &Path) -> Result<(), WeirError> {
-        self.detach();
         let file = open_fifo_nonblocking(path)?;
+        self.detach();
         self.register_reader_source(file, SourceKind::Fifo(path.to_path_buf()))
     }
 
@@ -174,12 +182,17 @@ impl<T: StatusInputTarget> StatusInputController<T> {
         F: AsFd + 'static,
         for<'a> &'a F: Read,
     {
-        self.detach();
         set_nonblocking(&reader).map_err(|err| WeirError::StatusInput {
             path: None,
             message: format!("设置管道非阻塞模式失败: {err}"),
         })?;
+        self.detach();
         self.register_reader_source(reader, SourceKind::Stdin)
+    }
+
+    fn finish_exhausted_stdin(&mut self) {
+        self.detach();
+        self.stdin_eof_reached = true;
     }
 
     fn register_reader_source<F>(&mut self, reader: F, kind: SourceKind) -> Result<(), WeirError>
@@ -269,18 +282,62 @@ impl<T: StatusInputTarget> StatusInputController<T> {
         if self.generation != expected_gen {
             return;
         }
+        if self.try_register_fifo_for_generation(expected_gen, path) {
+            self.retry_timer_token = None;
+            return;
+        }
+        self.schedule_fifo_retry_timer(expected_gen, path.to_path_buf());
+    }
+
+    fn try_register_fifo_for_generation(&mut self, expected_gen: u64, path: &Path) -> bool {
+        if self.generation != expected_gen {
+            return false;
+        }
         match open_fifo_nonblocking(path) {
             Ok(file) => {
-                if let Err(err) =
-                    self.register_reader_source(file, SourceKind::Fifo(path.to_path_buf()))
-                {
-                    warn!(path = %path.display(), error = %err, "重新注册 FIFO 事件源失败");
-                } else {
-                    debug!(path = %path.display(), "FIFO 写端已关闭，已重新打开并等待新写入");
+                match self.register_reader_source(file, SourceKind::Fifo(path.to_path_buf())) {
+                    Ok(()) => {
+                        debug!(path = %path.display(), "FIFO 写端已关闭，已重新打开并等待新写入");
+                        true
+                    }
+                    Err(err) => {
+                        warn!(path = %path.display(), error = %err, "重新注册 FIFO 事件源失败");
+                        false
+                    }
                 }
             }
             Err(err) => {
-                warn!(path = %path.display(), error = %err, "写端关闭后重新打开 FIFO 失败");
+                warn!(path = %path.display(), error = %err, "写端关闭后重新打开 FIFO 失败，将定时重试");
+                false
+            }
+        }
+    }
+
+    fn schedule_fifo_retry_timer(&mut self, expected_gen: u64, path: PathBuf) {
+        if self.generation != expected_gen {
+            return;
+        }
+        if let Some(old_timer) = self.retry_timer_token.take() {
+            self.loop_handle.remove(old_timer);
+        }
+        let timer = Timer::from_duration(FIFO_REOPEN_RETRY_DELAY);
+        match self.loop_handle.insert_source(timer, move |_, _, target| {
+            let ctrl = target.status_input_controller();
+            if ctrl.generation != expected_gen {
+                return TimeoutAction::Drop;
+            }
+            if ctrl.try_register_fifo_for_generation(expected_gen, &path) {
+                ctrl.retry_timer_token = None;
+                TimeoutAction::Drop
+            } else {
+                TimeoutAction::ToDuration(FIFO_REOPEN_RETRY_DELAY)
+            }
+        }) {
+            Ok(token) => {
+                self.retry_timer_token = Some(token);
+            }
+            Err(err) => {
+                warn!(error = %err.error, "创建 FIFO 重连定时器失败");
             }
         }
     }
@@ -309,7 +366,7 @@ pub fn attach_status_input<T: StatusInputTarget>(
 
     if file_type == FileType::RegularFile {
         // 常规文件无法挂载 epoll，直接同步读到 EOF 后保持进程运行
-        target.status_input_controller().detach();
+        target.status_input_controller().finish_exhausted_stdin();
         let mut decoder = StatusLineDecoder::new();
         let mut buf = [0u8; READ_CHUNK_BYTES];
         let mut stdin_ref = &stdin;
@@ -325,33 +382,22 @@ pub fn attach_status_input<T: StatusInputTarget>(
             }
         }
         decoder.finish_eof();
-        target.status_input_controller().stdin_eof_reached = true;
         target.on_status_eof();
         return Ok(());
     }
 
     if file_type == FileType::CharacterDevice && !stdin.is_terminal() {
         // 如 /dev/null 等非 TTY 字符设备不支持 epoll（EPERM），直接按 EOF 保活处理
-        target.status_input_controller().detach();
-        target.status_input_controller().stdin_eof_reached = true;
+        target.status_input_controller().finish_exhausted_stdin();
         target.on_status_eof();
         return Ok(());
     }
 
-    let restore_flags = if stdin.is_terminal() {
-        Some(
-            set_nonblocking(&stdin).map_err(|err| WeirError::StatusInput {
-                path: None,
-                message: format!("设置终端 stdin 非阻塞模式失败: {err}"),
-            })?,
-        )
-    } else {
-        set_nonblocking(&stdin).map_err(|err| WeirError::StatusInput {
-            path: None,
-            message: format!("设置 stdin 非阻塞模式失败: {err}"),
-        })?;
-        None
-    };
+    let original_flags = set_nonblocking(&stdin).map_err(|err| WeirError::StatusInput {
+        path: None,
+        message: format!("设置 stdin 非阻塞模式失败: {err}"),
+    })?;
+    let restore_flags = stdin.is_terminal().then_some(original_flags);
 
     let guard = StdinFdGuard {
         stdin,
@@ -361,7 +407,7 @@ pub fn attach_status_input<T: StatusInputTarget>(
     ctrl.detach();
     if let Err(err) = ctrl.register_reader_source(guard, SourceKind::Stdin) {
         warn!(error = %err, "无法监听 stdin 事件源，按 EOF 保活继续运行");
-        ctrl.stdin_eof_reached = true;
+        ctrl.finish_exhausted_stdin();
         target.on_status_eof();
     }
     Ok(())

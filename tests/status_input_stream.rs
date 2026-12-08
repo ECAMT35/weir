@@ -305,6 +305,17 @@ fn calloop_fifo_clears_on_writer_close_and_rejects_invalid_paths() {
         .attach_fifo(&fifo_path)
         .expect("attach fifo");
 
+    // 已有活跃事件源时切换到非法路径不应卸掉现有可用事件源
+    assert!(matches!(
+        harness.controller.attach_fifo(&missing_fifo),
+        Err(WeirError::StatusInput { .. })
+    ));
+    assert!(harness.controller.is_active());
+    assert_eq!(
+        harness.controller.current_fifo_path(),
+        Some(fifo_path.as_path())
+    );
+
     // 写端 1 保持打开期间，状态应可见
     let mut w1 = fs::OpenOptions::new()
         .write(true)
