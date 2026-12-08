@@ -817,35 +817,27 @@ impl BarFrame {
         {
             return Some(BarHitTarget::Tag(slot.number));
         }
-        if self
-            .layout
-            .as_ref()
-            .is_some_and(|sec| sec.bounds.contains_point(x, y))
-        {
-            return Some(BarHitTarget::Layout);
-        }
-        if self
-            .mode
-            .as_ref()
-            .is_some_and(|sec| sec.bounds.contains_point(x, y))
-        {
-            return Some(BarHitTarget::Mode);
-        }
-        if self
-            .title
-            .as_ref()
-            .is_some_and(|sec| sec.bounds.contains_point(x, y))
-        {
-            return Some(BarHitTarget::Title);
-        }
-        if self
-            .status
-            .as_ref()
-            .is_some_and(|sec| sec.bounds.contains_point(x, y))
-        {
-            return Some(BarHitTarget::Status);
-        }
-        None
+        [
+            (
+                self.layout.as_ref().map(|sec| sec.bounds),
+                BarHitTarget::Layout,
+            ),
+            (self.mode.as_ref().map(|sec| sec.bounds), BarHitTarget::Mode),
+            (
+                self.title.as_ref().map(|sec| sec.bounds),
+                BarHitTarget::Title,
+            ),
+            (
+                self.status.as_ref().map(|sec| sec.bounds),
+                BarHitTarget::Status,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(bounds, target)| {
+            bounds
+                .filter(|rect| rect.contains_point(x, y))
+                .map(|_| target)
+        })
     }
 }
 

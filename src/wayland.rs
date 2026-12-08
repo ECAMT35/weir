@@ -307,25 +307,11 @@ impl ScrollAccumulator {
         } else if vertical.value120 != 0 {
             self.abs = 0.0;
             self.v120 = self.v120.saturating_add(vertical.value120);
-            while self.v120 <= -120 && steps.len() < MAX_STEPS_PER_EVENT {
-                steps.push(PointerButton::ScrollUp);
-                self.v120 += 120;
-            }
-            while self.v120 >= 120 && steps.len() < MAX_STEPS_PER_EVENT {
-                steps.push(PointerButton::ScrollDown);
-                self.v120 -= 120;
-            }
+            drain_scroll_detents(&mut self.v120, 120, MAX_STEPS_PER_EVENT, &mut steps);
         } else if vertical.absolute != 0.0 && vertical.absolute.is_finite() {
             self.v120 = 0;
             self.abs += vertical.absolute;
-            while self.abs <= -ABS_STEP_PX && steps.len() < MAX_STEPS_PER_EVENT {
-                steps.push(PointerButton::ScrollUp);
-                self.abs += ABS_STEP_PX;
-            }
-            while self.abs >= ABS_STEP_PX && steps.len() < MAX_STEPS_PER_EVENT {
-                steps.push(PointerButton::ScrollDown);
-                self.abs -= ABS_STEP_PX;
-            }
+            drain_scroll_detents(&mut self.abs, ABS_STEP_PX, MAX_STEPS_PER_EVENT, &mut steps);
         }
 
         if vertical.stop {
@@ -333,6 +319,21 @@ impl ScrollAccumulator {
         }
 
         steps
+    }
+}
+
+fn drain_scroll_detents<T>(accum: &mut T, step: T, max_steps: usize, steps: &mut Vec<PointerButton>)
+where
+    T: Copy + PartialOrd + std::ops::Neg<Output = T> + std::ops::AddAssign + std::ops::SubAssign,
+{
+    let neg_step = -step;
+    while *accum <= neg_step && steps.len() < max_steps {
+        steps.push(PointerButton::ScrollUp);
+        *accum += step;
+    }
+    while *accum >= step && steps.len() < max_steps {
+        steps.push(PointerButton::ScrollDown);
+        *accum -= step;
     }
 }
 

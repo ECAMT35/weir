@@ -512,35 +512,21 @@ impl BarEngine {
         };
 
         let tag_cmd = match button {
-            PointerButton::Left => RiverCommand {
-                args: vec![
-                    "set-focused-tags".to_string(),
-                    TagMask::from_tag(tag).0.to_string(),
-                ],
-            },
+            PointerButton::Left => set_focused_tags_command(tag),
             PointerButton::Right => RiverCommand {
                 args: vec![
                     "toggle-focused-tags".to_string(),
                     TagMask::from_tag(tag).0.to_string(),
                 ],
             },
-            PointerButton::ScrollUp => {
-                let target_tag = cycle_visible_tag(&frame.tags, output.focused_tags, -1)?;
-                RiverCommand {
-                    args: vec![
-                        "set-focused-tags".to_string(),
-                        TagMask::from_tag(target_tag).0.to_string(),
-                    ],
-                }
-            }
-            PointerButton::ScrollDown => {
-                let target_tag = cycle_visible_tag(&frame.tags, output.focused_tags, 1)?;
-                RiverCommand {
-                    args: vec![
-                        "set-focused-tags".to_string(),
-                        TagMask::from_tag(target_tag).0.to_string(),
-                    ],
-                }
+            PointerButton::ScrollUp | PointerButton::ScrollDown => {
+                let delta = if button == PointerButton::ScrollUp {
+                    -1
+                } else {
+                    1
+                };
+                let target_tag = cycle_visible_tag(&frame.tags, output.focused_tags, delta)?;
+                set_focused_tags_command(target_tag)
             }
             PointerButton::Middle => return None,
         };
@@ -620,6 +606,15 @@ fn expand_placeholders(template: &str, ctx: &PlaceholderContext<'_>) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn set_focused_tags_command(tag: TagNumber) -> RiverCommand {
+    RiverCommand {
+        args: vec![
+            "set-focused-tags".to_string(),
+            TagMask::from_tag(tag).0.to_string(),
+        ],
+    }
 }
 
 /// 在可见 **Tag** 列表中按步长（`-1` 向前、`+1` 向后）轮询下一个目标 **Tag**。
