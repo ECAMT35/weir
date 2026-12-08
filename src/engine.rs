@@ -1,10 +1,10 @@
 //! Core Bar Engine：负责状态归约与不可变 `BarFrame` 构建。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{
-    BarConfig, BarFrame, CompositorEvent, LayoutSection, OutputId, Rect, StatusEofPolicy,
-    StatusSection, TagMask, TagNumber, TagSlot, TagVisualState,
+    BarConfig, BarFrame, CompositorEvent, LayoutSection, ModeSection, OutputId, Rect, SeatId,
+    StatusEofPolicy, StatusSection, TagMask, TagNumber, TagSlot, TagVisualState, TitleSection,
 };
 use crate::status_markup::scan_status_segments;
 
@@ -23,11 +23,20 @@ struct OutputState {
     layout_name: Option<String>,
 }
 
+/// 单个 **Seat** 的焦点与交互模式状态快照。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SeatState {
+    focused_output: Option<OutputId>,
+    focused_view: String,
+    mode: String,
+}
+
 /// 独立于 Wayland 连接状态的核心状态栏引擎。
 #[derive(Debug)]
 pub struct BarEngine {
     config: BarConfig,
     outputs: HashMap<OutputId, OutputState>,
+    seats: BTreeMap<SeatId, SeatState>,
     status_line: Option<String>,
 }
 
@@ -38,6 +47,7 @@ impl BarEngine {
         Self {
             config,
             outputs: HashMap::new(),
+            seats: BTreeMap::new(),
             status_line: None,
         }
     }
@@ -82,6 +92,18 @@ impl BarEngine {
         }
     }
 
+    /// 查询指定 **Output** 当前是否持有至少一个 **Seat** 的焦点。
+    #[must_use]
+    pub fn is_output_focused(&self, output_id: OutputId) -> bool {
+        self.focused_seat_for(output_id).is_some()
+    }
+
+    fn focused_seat_for(&self, output_id: OutputId) -> Option<&SeatState> {
+        self.seats
+            .values()
+            .find(|seat| seat.focused_output == Some(output_id))
+    }
+
     /// 归约一条来自合成器的状态事件。
     pub fn apply_event(&mut self, event: CompositorEvent) {
         match event {
@@ -90,6 +112,11 @@ impl BarEngine {
             }
             CompositorEvent::OutputRemoved { output_id } => {
                 self.outputs.remove(&output_id);
+                for seat in self.seats.values_mut() {
+                    if seat.focused_output == Some(output_id) {
+                        seat.focused_output = None;
+                    }
+                }
             }
             CompositorEvent::OutputFocusedTags { output_id, tags } => {
                 self.outputs.entry(output_id).or_default().focused_tags = tags;
@@ -106,6 +133,27 @@ impl BarEngine {
             }
             CompositorEvent::OutputLayoutName { output_id, name } => {
                 self.outputs.entry(output_id).or_default().layout_name = name;
+            }
+            CompositorEvent::SeatAdded { seat_id } => {
+                self.seats.entry(seat_id).or_default();
+            }
+            CompositorEvent::SeatRemoved { seat_id } => {
+                self.seats.remove(&seat_id);
+            }
+            CompositorEvent::SeatFocusedOutput { seat_id, output_id } => {
+                self.seats.entry(seat_id).or_default().focused_output = Some(output_id);
+            }
+            CompositorEvent::SeatUnfocusedOutput { seat_id, output_id } => {
+                let seat = self.seats.entry(seat_id).or_default();
+                if seat.focused_output == Some(output_id) {
+                    seat.focused_output = None;
+                }
+            }
+            CompositorEvent::SeatFocusedView { seat_id, title } => {
+                self.seats.entry(seat_id).or_default().focused_view = title;
+            }
+            CompositorEvent::SeatMode { seat_id, name } => {
+                self.seats.entry(seat_id).or_default().mode = name;
             }
         }
     }
@@ -163,19 +211,43 @@ impl BarEngine {
         }
 
         let tags_right = layout_cursor.cursor_x;
+        let focused_seat = self.focused_seat_for(output_id);
+        let focused = focused_seat.is_some();
 
         let mut layout = if self.config.sections.layout {
             state
                 .layout_name
                 .as_deref()
                 .filter(|name| !name.is_empty())
-                .map(|name| LayoutSection {
-                    text: name.to_string(),
-                    bounds: layout_cursor.allocate_text_section(
+                .and_then(|name| {
+                    let bounds = layout_cursor.allocate_text_section(
                         &self.config,
                         name,
                         self.config.section_padding_x,
-                    ),
+                    );
+                    (bounds.width > 0).then(|| LayoutSection {
+                        text: name.to_string(),
+                        bounds,
+                    })
+                })
+        } else {
+            None
+        };
+
+        let mut mode = if self.config.sections.mode {
+            focused_seat
+                .map(|seat| seat.mode.as_str())
+                .filter(|name| !name.is_empty())
+                .and_then(|name| {
+                    let bounds = layout_cursor.allocate_text_section(
+                        &self.config,
+                        name,
+                        self.config.section_padding_x,
+                    );
+                    (bounds.width > 0).then(|| ModeSection {
+                        text: name.to_string(),
+                        bounds,
+                    })
                 })
         } else {
             None
@@ -213,11 +285,6 @@ impl BarEngine {
                         return None;
                     }
                     let status_x = width.saturating_sub(status_width);
-                    if let Some(layout_sec) = layout.as_mut() {
-                        let layout_x = u32::try_from(layout_sec.bounds.x).unwrap_or(0);
-                        let max_layout_w = status_x.saturating_sub(layout_x);
-                        layout_sec.bounds.width = layout_sec.bounds.width.min(max_layout_w);
-                    }
                     Some(StatusSection::new(
                         text.to_string(),
                         Rect {
@@ -233,15 +300,137 @@ impl BarEngine {
             None
         };
 
+        let right_start = status
+            .as_ref()
+            .and_then(|sec| u32::try_from(sec.bounds.x).ok())
+            .unwrap_or(width);
+
+        if let Some(layout_sec) = layout.as_mut()
+            && !clamp_section_to_right_limit(&mut layout_sec.bounds, right_start)
+        {
+            layout = None;
+        }
+        if let Some(mode_sec) = mode.as_mut()
+            && !clamp_section_to_right_limit(&mut mode_sec.bounds, right_start)
+        {
+            mode = None;
+        }
+
+        let left_end = mode
+            .as_ref()
+            .map(|m| m.bounds)
+            .or_else(|| layout.as_ref().map(|l| l.bounds))
+            .map_or(tags_right, |rect| {
+                u32::try_from(rect.x)
+                    .unwrap_or(0)
+                    .saturating_add(rect.width)
+            });
+
+        let available_title_width = right_start.saturating_sub(left_end);
+        let pad_x2 = self.config.section_padding_x.saturating_mul(2);
+        let max_title_text_width = available_title_width.saturating_sub(pad_x2);
+
+        let title = if self.config.sections.title && max_title_text_width > 0 {
+            focused_seat
+                .map(|seat| seat.focused_view.as_str())
+                .filter(|raw| !raw.is_empty())
+                .and_then(|raw| {
+                    fit_title_to_width(
+                        raw,
+                        max_title_text_width,
+                        &self.config,
+                        layout_cursor.measurer,
+                    )
+                    .map(|(fitted, text_width)| {
+                        let title_width =
+                            text_width.saturating_add(pad_x2).min(available_title_width);
+                        TitleSection {
+                            text: fitted,
+                            bounds: Rect {
+                                x: i32::try_from(left_end).unwrap_or(i32::MAX),
+                                y: 0,
+                                width: title_width,
+                                height,
+                            },
+                        }
+                    })
+                })
+        } else {
+            None
+        };
+
         Some(BarFrame {
             output_id,
             width,
             height,
+            focused,
             tags,
             layout,
+            mode,
+            title,
             status,
         })
     }
+}
+
+/// 将左侧文本区块（`Layout` / `Mode`）裁剪到 `right_limit` 之前；若无剩余宽度则返回 `false`。
+fn clamp_section_to_right_limit(bounds: &mut Rect, right_limit: u32) -> bool {
+    let start_x = u32::try_from(bounds.x).unwrap_or(0);
+    if start_x >= right_limit {
+        bounds.width = 0;
+        return false;
+    }
+    bounds.width = bounds.width.min(right_limit - start_x);
+    bounds.width > 0
+}
+
+/// 在 UTF-8 字符边界上将标题适配到 `max_text_width` 内；超出时截断并追加 `...`。
+fn fit_title_to_width(
+    title: &str,
+    max_text_width: u32,
+    config: &BarConfig,
+    measurer: &mut dyn TextMeasurer,
+) -> Option<(String, u32)> {
+    const ELLIPSIS: &str = "...";
+
+    let full_width = measurer.measure_text_width(title, config);
+    if full_width <= max_text_width {
+        return Some((title.to_string(), full_width));
+    }
+
+    let ellipsis_width = measurer.measure_text_width(ELLIPSIS, config);
+    if max_text_width < ellipsis_width {
+        return None;
+    }
+
+    // 收集所有合法前缀切分字节偏移（包含 0，即仅显示 "..."），二分搜索最长合法前缀
+    let prefix_ends: Vec<usize> = title.char_indices().map(|(idx, _)| idx).collect();
+    let mut lo = 0usize;
+    let mut hi = prefix_ends.len();
+    let mut best_end = 0usize;
+    let mut best_width = ellipsis_width;
+    let mut candidate = String::with_capacity(title.len().min(128) + ELLIPSIS.len());
+
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let end_byte = prefix_ends[mid];
+        candidate.clear();
+        candidate.push_str(&title[..end_byte]);
+        candidate.push_str(ELLIPSIS);
+        let candidate_width = measurer.measure_text_width(&candidate, config);
+        if candidate_width <= max_text_width {
+            best_end = end_byte;
+            best_width = candidate_width;
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    candidate.clear();
+    candidate.push_str(&title[..best_end]);
+    candidate.push_str(ELLIPSIS);
+    Some((candidate, best_width))
 }
 
 struct FrameLayoutCursor<'a> {

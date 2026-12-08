@@ -2,7 +2,7 @@
 
 use weir::engine::{BarEngine, TextMeasurer};
 use weir::model::{
-    BarConfig, Color, CompositorEvent, OutputId, StatusEofPolicy, StatusSegment, TagMask,
+    BarConfig, Color, CompositorEvent, OutputId, SeatId, StatusEofPolicy, StatusSegment, TagMask,
     TagNumber, TagVisualState,
 };
 
@@ -13,6 +13,26 @@ struct FixedWidthMeasurer {
 impl TextMeasurer for FixedWidthMeasurer {
     fn measure_text_width(&mut self, text: &str, _config: &BarConfig) -> u32 {
         (text.chars().count() as u32) * self.char_width
+    }
+}
+
+/// 模拟 ASCII 窄字符与 CJK/Emoji 宽字符混排的宽度测量器。
+struct MixedWidthMeasurer {
+    ascii_width: u32,
+    wide_width: u32,
+}
+
+impl TextMeasurer for MixedWidthMeasurer {
+    fn measure_text_width(&mut self, text: &str, _config: &BarConfig) -> u32 {
+        text.chars()
+            .map(|ch| {
+                if ch.is_ascii() {
+                    self.ascii_width
+                } else {
+                    self.wide_width
+                }
+            })
+            .sum()
     }
 }
 
@@ -476,4 +496,305 @@ fn escapes_double_caret_falls_back_on_malformed_or_ca_and_honors_markup_toggle()
             bg: None,
         }]
     );
+}
+
+#[test]
+fn displays_seat_mode_and_focused_title_only_on_focused_output_and_respects_section_toggles() {
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let out_a = OutputId(1);
+    let out_b = OutputId(2);
+    let seat = SeatId(10);
+    let cfg = BarConfig::default();
+    let pad = cfg.section_padding_x;
+
+    let mut engine = BarEngine::new(cfg.clone());
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out_a });
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out_b });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: out_a,
+        name: Some("rivertile".to_string()),
+    });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: out_b,
+        name: Some("rivertile".to_string()),
+    });
+
+    // Seat 聚焦 out_a，并推送 Mode 与焦点窗口标题
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: out_a,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "normal".to_string(),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Alacritty".to_string(),
+    });
+
+    let frame_a = engine
+        .build_frame(out_a, 1280, 26, &mut measurer)
+        .expect("out_a frame should exist");
+    let frame_b = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("out_b frame should exist");
+
+    assert!(frame_a.focused);
+    let layout_a = frame_a.layout.expect("layout on out_a");
+    let mode_a = frame_a.mode.expect("mode on focused out_a");
+    let title_a = frame_a.title.expect("title on focused out_a");
+    assert_eq!(mode_a.text, "normal");
+    assert_eq!(title_a.text, "Alacritty");
+    assert_eq!(
+        mode_a.bounds.x,
+        layout_a.bounds.x + layout_a.bounds.width as i32
+    );
+    assert_eq!(mode_a.bounds.width, 6 * 8 + pad * 2);
+    assert_eq!(
+        title_a.bounds.x,
+        mode_a.bounds.x + mode_a.bounds.width as i32
+    );
+    assert_eq!(title_a.bounds.width, 9 * 8 + pad * 2);
+
+    // 未聚焦的 out_b 不展示 Mode 与焦点标题
+    assert!(!frame_b.focused);
+    assert!(frame_b.mode.is_none());
+    assert!(frame_b.title.is_none());
+
+    // 切换 Mode 并迁移焦点到 out_b（含乱序到达的 unfocused_output）
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "resize".to_string(),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: out_b,
+    });
+    engine.apply_event(CompositorEvent::SeatUnfocusedOutput {
+        seat_id: seat,
+        output_id: out_a,
+    });
+
+    let after_a = engine
+        .build_frame(out_a, 1280, 26, &mut measurer)
+        .expect("out_a frame");
+    let after_b = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("out_b frame");
+    assert!(!after_a.focused);
+    assert!(after_a.mode.is_none());
+    assert!(after_a.title.is_none());
+    assert!(after_b.focused);
+    assert_eq!(
+        after_b.mode.as_ref().map(|m| m.text.as_str()),
+        Some("resize")
+    );
+    assert_eq!(
+        after_b.title.as_ref().map(|t| t.text.as_str()),
+        Some("Alacritty")
+    );
+
+    // 配置隐藏 Mode 后仅保留标题，且标题紧接 Layout
+    let mut no_mode_cfg = cfg.clone();
+    no_mode_cfg.sections.mode = false;
+    engine.update_config(no_mode_cfg);
+    let no_mode_frame = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("out_b frame");
+    assert!(no_mode_frame.focused);
+    assert!(no_mode_frame.mode.is_none());
+    let layout_b = no_mode_frame.layout.expect("layout");
+    let title_b = no_mode_frame.title.expect("title");
+    assert_eq!(
+        title_b.bounds.x,
+        layout_b.bounds.x + layout_b.bounds.width as i32
+    );
+
+    // 配置隐藏 Title 后仅保留 Mode
+    let mut no_title_cfg = cfg;
+    no_title_cfg.sections.title = false;
+    engine.update_config(no_title_cfg);
+    let no_title_frame = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("out_b frame");
+    assert_eq!(
+        no_title_frame.mode.as_ref().map(|m| m.text.as_str()),
+        Some("resize")
+    );
+    assert!(no_title_frame.title.is_none());
+
+    // 空标题/空 Mode 不生成空占位区块
+    engine.update_config(BarConfig::default());
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: String::new(),
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: String::new(),
+    });
+    let empty_seat_frame = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("out_b frame");
+    assert!(empty_seat_frame.focused);
+    assert!(empty_seat_frame.mode.is_none());
+    assert!(empty_seat_frame.title.is_none());
+}
+
+#[test]
+fn truncates_long_ascii_and_cjk_unicode_titles_within_remaining_budget() {
+    let mut measurer = MixedWidthMeasurer {
+        ascii_width: 8,
+        wide_width: 16,
+    };
+    let output = OutputId(1);
+    let seat = SeatId(1);
+    let cfg = BarConfig {
+        tag_labels: vec!["1".into(), "2".into()],
+        tag_padding_x: 6,
+        section_padding_x: 10,
+        ..BarConfig::default()
+    };
+    // 2 个 Tag: 每个 8 + 12 = 20px -> 共 40px
+    // Layout "tile": 4*8 + 20 = 52px -> 右边界 92px
+    // Mode "normal": 6*8 + 20 = 68px -> 右边界 160px
+    // Status "CPU 99%": 7*8 + 20 = 76px -> 占 324..400 (当总宽 400 时)
+    // 剩余给 Title 总预算 = 324 - 160 = 164px，扣除左右 padding 20px -> 文本可用 144px
+    let mut engine = BarEngine::new(cfg.clone());
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("tile".to_string()),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: output,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "normal".to_string(),
+    });
+    engine.update_status_line("CPU 99%");
+
+    // 1. 混合 CJK 与 Emoji 超长标题：必须合法 UTF-8 截断且以 "..." 结尾，不侵入 Status
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "🦀终端项目设计文档与架构说明长标题".to_string(),
+    });
+    let frame = engine
+        .build_frame(output, 400, 26, &mut measurer)
+        .expect("frame should exist");
+    let mode = frame.mode.as_ref().expect("mode should remain intact");
+    let status = frame.status.as_ref().expect("status should remain intact");
+    let title = frame.title.as_ref().expect("title should be present");
+
+    assert_eq!(mode.bounds.x + mode.bounds.width as i32, 160);
+    assert_eq!(status.bounds.x, 324);
+    assert_eq!(title.bounds.x, 160);
+    assert!(title.bounds.x + title.bounds.width as i32 <= status.bounds.x);
+    assert!(title.text.ends_with("..."));
+    // "..." 占 24px，剩余 120px 最多容纳 7 个宽字符 (7*16=112, 112+24=136 <= 144; 8*16+24=152 > 144)
+    assert_eq!(title.text, "🦀终端项目设计...");
+    assert!(measurer.measure_text_width(&title.text, &cfg) <= 144);
+
+    // 2. 纯 ASCII 超长标题同样精确填满 144px（15 个 8px 字符 + "..." 24px = 144px）
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "0123456789abcdefghijklmnopqrstuvwxyz".to_string(),
+    });
+    let ascii_frame = engine
+        .build_frame(output, 400, 26, &mut measurer)
+        .expect("ascii frame");
+    let ascii_title = ascii_frame.title.as_ref().expect("ascii title");
+    assert_eq!(ascii_title.text, "0123456789abcde...");
+    assert_eq!(measurer.measure_text_width(&ascii_title.text, &cfg), 144);
+
+    // 2. 当剩余空间连 "..."（24px）+ padding（20px）= 44px 都放不下时，隐藏 Title 而不溢出
+    // 左区 160px + 右区 76px = 236px，总宽 270px 时剩余 34px (< 44px)
+    let tight_frame = engine
+        .build_frame(output, 270, 26, &mut measurer)
+        .expect("tight frame should exist");
+    assert!(tight_frame.mode.is_some());
+    assert!(tight_frame.status.is_some());
+    assert!(tight_frame.title.is_none());
+}
+
+#[test]
+fn preserves_tags_and_avoids_overlap_or_overflow_on_extreme_narrow_bars() {
+    let mut measurer = FixedWidthMeasurer { char_width: 10 };
+    let output = OutputId(1);
+    let seat = SeatId(1);
+    let cfg = BarConfig {
+        tag_labels: vec!["1".into(), "2".into(), "3".into()],
+        tag_padding_x: 5,
+        section_padding_x: 5,
+        ..BarConfig::default()
+    };
+    // 3 个 Tag 各宽 20px -> 0..60
+    let mut engine = BarEngine::new(cfg);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("rivertile".to_string()),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: output,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "resize".to_string(),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Long Window Title".to_string(),
+    });
+    engine.update_status_line("STATUS-LONG");
+
+    // 场景 A：总宽 100px，Tags 占 60px，Status 占 40px（60..100），Layout/Mode/Title 不得覆盖 Tags 或 Status
+    let narrow = engine
+        .build_frame(output, 100, 24, &mut measurer)
+        .expect("narrow frame");
+    let tags_right = narrow
+        .tags
+        .last()
+        .map_or(0, |t| t.bounds.x + t.bounds.width as i32);
+    assert_eq!(tags_right, 60);
+    let status = narrow.status.expect("status should occupy 60..100");
+    assert_eq!(status.bounds.x, 60);
+    assert_eq!(status.bounds.x + status.bounds.width as i32, 100);
+    assert!(narrow.layout.is_none());
+    assert!(narrow.mode.is_none());
+    assert!(narrow.title.is_none());
+
+    // 场景 B：总宽 130px，Tags 0..60，Status 120px 裁剪到 70px（60..130）或若 Status 更短（如 "OK" = 30px -> 100..130）
+    // Layout 100px 与 Mode 70px 共同竞争 60..100，Mode 起点已在 100 之外应被安全裁剪掉
+    engine.update_status_line("OK"); // 2*10 + 10 = 30px -> 100..130
+    let partial = engine
+        .build_frame(output, 130, 24, &mut measurer)
+        .expect("partial frame");
+    let partial_status = partial.status.expect("status at 100..130");
+    assert_eq!(partial_status.bounds.x, 100);
+    if let Some(layout) = partial.layout {
+        assert_eq!(layout.bounds.x, 60);
+        assert!(layout.bounds.x + layout.bounds.width as i32 <= partial_status.bounds.x);
+    }
+    if let Some(mode) = partial.mode {
+        assert!(mode.bounds.x + mode.bounds.width as i32 <= partial_status.bounds.x);
+    }
+    assert!(partial.title.is_none());
+
+    // 场景 C：总宽 45px，连 Tags 自身（60px）都超出 Bar 宽度：所有区块不得溢出 45px
+    let ultra_narrow = engine
+        .build_frame(output, 45, 24, &mut measurer)
+        .expect("ultra narrow frame");
+    for tag in &ultra_narrow.tags {
+        assert!(tag.bounds.x >= 0);
+        assert!(tag.bounds.x + tag.bounds.width as i32 <= 45);
+    }
+    assert!(ultra_narrow.layout.is_none());
+    assert!(ultra_narrow.mode.is_none());
+    assert!(ultra_narrow.title.is_none());
+    assert!(ultra_narrow.status.is_none());
 }

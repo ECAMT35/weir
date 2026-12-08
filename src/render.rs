@@ -110,6 +110,14 @@ impl BarRenderer {
             );
         }
 
+        if let Some(mode) = &frame.mode {
+            self.draw_section_text(&mut pixmap, &mode.text, mode.bounds, config, line_height);
+        }
+
+        if let Some(title) = &frame.title {
+            self.draw_section_text(&mut pixmap, &title.text, title.bounds, config, line_height);
+        }
+
         if let Some(status) = &frame.status {
             self.draw_status_section(&mut pixmap, status, config, line_height);
         }

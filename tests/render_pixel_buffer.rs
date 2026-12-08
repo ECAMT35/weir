@@ -1,7 +1,7 @@
 //! 纯 Rust 像素光栅化公共接缝集成测试（不依赖 Wayland 合成器）。
 
 use weir::engine::BarEngine;
-use weir::model::{BarConfig, Color, CompositorEvent, OutputId, TagMask};
+use weir::model::{BarConfig, Color, CompositorEvent, OutputId, SeatId, TagMask};
 use weir::render::BarRenderer;
 
 fn argb_le_bytes(color: Color) -> [u8; 4] {
@@ -385,4 +385,80 @@ fn renders_translucent_local_bg_and_escaped_double_caret_pixels() {
     assert!(g > config.theme.bar_bg.g);
     assert!(r < config.theme.bar_bg.r);
     assert!(b < config.theme.bar_bg.b);
+}
+
+#[test]
+fn renders_seat_mode_and_truncated_unicode_title_without_overwriting_status() {
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let height = renderer.bar_height(&config);
+    let width = 640u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    let seat = SeatId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("rivertile".to_string()),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: output,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "resize".to_string(),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Weir 状态栏超长焦点窗口标题测试 — 1234567890ABCDEFGHIJKLMNOPQRSTUVWXYZ".to_string(),
+    });
+    engine.update_status_line("CPU 12%");
+
+    let frame = engine
+        .build_frame(output, width, height, &mut renderer)
+        .expect("frame should be built");
+    let mode = frame.mode.as_ref().expect("mode section should exist");
+    let title = frame.title.as_ref().expect("title section should exist");
+    let status = frame.status.as_ref().expect("status section should exist");
+
+    assert_eq!(mode.text, "resize");
+    assert!(title.text.ends_with("..."));
+    assert!(title.bounds.x >= mode.bounds.x + mode.bounds.width as i32);
+    assert!(title.bounds.x + title.bounds.width as i32 <= status.bounds.x);
+    assert_eq!(status.bounds.x + status.bounds.width as i32, width as i32);
+
+    let pixels = renderer
+        .render_argb8888(&frame, &config)
+        .expect("render should succeed");
+    let bar_bg = argb_le_bytes(config.theme.bar_bg);
+
+    assert!(rect_has_non_uniform_or_different_pixels(
+        &pixels,
+        width,
+        mode.bounds.x as u32,
+        mode.bounds.y as u32,
+        mode.bounds.width,
+        mode.bounds.height,
+        bar_bg,
+    ));
+    assert!(rect_has_non_uniform_or_different_pixels(
+        &pixels,
+        width,
+        title.bounds.x as u32,
+        title.bounds.y as u32,
+        title.bounds.width,
+        title.bounds.height,
+        bar_bg,
+    ));
+    assert!(rect_has_non_uniform_or_different_pixels(
+        &pixels,
+        width,
+        status.bounds.x as u32,
+        status.bounds.y as u32,
+        status.bounds.width,
+        status.bounds.height,
+        bar_bg,
+    ));
 }

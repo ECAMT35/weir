@@ -6,6 +6,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OutputId(pub u32);
 
+/// `river-classic` 管理的 **Seat** 唯一标识（对应 `wl_seat` 协议对象标识）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SeatId(pub u32);
+
 /// **Tag** 32 位位掩码封装。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TagMask(pub u32);
@@ -366,6 +370,44 @@ pub enum CompositorEvent {
         /// 新的 **Layout** 名称；`None` 表示已清除。
         name: Option<String>,
     },
+    /// 新增一个可用 **Seat**。
+    SeatAdded {
+        /// **Seat** 标识。
+        seat_id: SeatId,
+    },
+    /// 某个 **Seat** 已移除。
+    SeatRemoved {
+        /// **Seat** 标识。
+        seat_id: SeatId,
+    },
+    /// 某个 **Seat** 将键盘焦点切入指定 **Output**。
+    SeatFocusedOutput {
+        /// **Seat** 标识。
+        seat_id: SeatId,
+        /// 获得焦点的 **Output** 标识。
+        output_id: OutputId,
+    },
+    /// 某个 **Seat** 离开指定 **Output** 的焦点。
+    SeatUnfocusedOutput {
+        /// **Seat** 标识。
+        seat_id: SeatId,
+        /// 失去焦点的 **Output** 标识。
+        output_id: OutputId,
+    },
+    /// 某个 **Seat** 当前聚焦窗口标题发生变更（空字符串表示无聚焦窗口或无标题）。
+    SeatFocusedView {
+        /// **Seat** 标识。
+        seat_id: SeatId,
+        /// 焦点窗口标题文本。
+        title: String,
+    },
+    /// 某个 **Seat** 当前所处的按键映射 **Mode** 发生变更。
+    SeatMode {
+        /// **Seat** 标识。
+        seat_id: SeatId,
+        /// 当前 **Mode** 名称。
+        name: String,
+    },
 }
 
 /// 布局帧中单个 **Tag** 的渲染与命中单元。
@@ -385,6 +427,24 @@ pub struct TagSlot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutSection {
     /// **Layout** 名称文本。
+    pub text: String,
+    /// 逻辑像素边界矩形。
+    pub bounds: Rect,
+}
+
+/// 布局帧中的 **Mode** 名称展示区块。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeSection {
+    /// **Mode** 名称文本。
+    pub text: String,
+    /// 逻辑像素边界矩形。
+    pub bounds: Rect,
+}
+
+/// 布局帧中的中间焦点窗口标题展示区块。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitleSection {
+    /// 经过宽度预算与 `...` 截断处理后的展示标题文本。
     pub text: String,
     /// 逻辑像素边界矩形。
     pub bounds: Rect,
@@ -454,10 +514,16 @@ pub struct BarFrame {
     pub width: u32,
     /// **Bar** 逻辑高度。
     pub height: u32,
+    /// 当前 **Output** 是否正持有至少一个 **Seat** 的焦点。
+    pub focused: bool,
     /// 按序排列的 **Tag** 列表。
     pub tags: Vec<TagSlot>,
     /// 当前 **Layout** 区块（若合成器尚未推送或已清除则为 `None`）。
     pub layout: Option<LayoutSection>,
+    /// 当前 **Mode** 区块（仅在激活 **Bar** 且启用 `sections.mode` 时展示）。
+    pub mode: Option<ModeSection>,
+    /// 当前焦点窗口标题区块（仅在激活 **Bar** 且启用 `sections.title` 时展示）。
+    pub title: Option<TitleSection>,
     /// 当前右侧 **StatusLine** 区块（若为空或已禁用则为 `None`）。
     pub status: Option<StatusSection>,
 }

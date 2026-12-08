@@ -1,15 +1,17 @@
 //! Wayland 运行时：`calloop` 单线程事件循环 + `smithay-client-toolkit` + `river-classic` 协议接入。
 
+use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, LoopSignal};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
-use smithay_client_toolkit::output::{OutputHandler, OutputState};
+use smithay_client_toolkit::output::{OutputData, OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
+use smithay_client_toolkit::seat::{Capability, SeatHandler, SeatState};
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::{
     Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
@@ -20,15 +22,16 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use smithay_client_toolkit::{delegate_dispatch2, delegate_registry, dispatch2::Dispatch2};
 use tracing::{debug, error, info, warn};
 use wayland_client::globals::registry_queue_init;
-use wayland_client::protocol::{wl_output, wl_shm, wl_surface};
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::protocol::{wl_output, wl_seat, wl_shm, wl_surface};
+use wayland_client::{Connection, Proxy, QueueHandle};
 
 use crate::RunOptions;
 use crate::config;
 use crate::engine::BarEngine;
 use crate::error::WeirError;
-use crate::model::{BarConfig, BarFrame, BarPosition, CompositorEvent, OutputId, TagMask};
+use crate::model::{BarConfig, BarFrame, BarPosition, CompositorEvent, OutputId, SeatId, TagMask};
 use crate::protocol::river_status::zriver_output_status_v1::{self, ZriverOutputStatusV1};
+use crate::protocol::river_status::zriver_seat_status_v1::{self, ZriverSeatStatusV1};
 use crate::protocol::river_status::zriver_status_manager_v1::{self, ZriverStatusManagerV1};
 use crate::render::BarRenderer;
 use crate::status_input::{self, StatusInputController, StatusInputTarget};
@@ -96,6 +99,7 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         loop_signal,
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
         compositor,
         layer_shell,
         shm,
@@ -106,8 +110,14 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         renderer: BarRenderer::new(),
         status_input: StatusInputController::new(event_loop.handle()),
         active_bar: None,
+        seat_statuses: HashMap::new(),
         exit: false,
     };
+
+    let initial_seats: Vec<_> = app.seat_state.seats().collect();
+    for seat in &initial_seats {
+        app.bind_seat_status(&qh, seat);
+    }
 
     status_input::attach_status_input(&mut app, initial_fifo.as_deref())?;
 
@@ -210,11 +220,22 @@ impl Drop for ActiveBar {
     }
 }
 
+struct ActiveSeat {
+    proxy: ZriverSeatStatusV1,
+}
+
+impl Drop for ActiveSeat {
+    fn drop(&mut self) {
+        self.proxy.destroy();
+    }
+}
+
 struct WeirApp {
     conn: Connection,
     loop_signal: LoopSignal,
     registry_state: RegistryState,
     output_state: OutputState,
+    seat_state: SeatState,
     compositor: CompositorState,
     layer_shell: LayerShell,
     shm: Shm,
@@ -225,6 +246,7 @@ struct WeirApp {
     renderer: BarRenderer,
     status_input: StatusInputController<Self>,
     active_bar: Option<ActiveBar>,
+    seat_statuses: HashMap<SeatId, ActiveSeat>,
     exit: bool,
 }
 
@@ -357,6 +379,34 @@ impl WeirApp {
             debug!(output_id = bar.output_id.0, "已卸载 Bar");
         }
     }
+
+    /// 为新发现的 `wl_seat` 绑定 `zriver_seat_status_v1` 并注册初始 **Seat**。
+    fn bind_seat_status(&mut self, qh: &QueueHandle<Self>, seat: &wl_seat::WlSeat) {
+        let seat_id = SeatId(seat.id().protocol_id());
+        if self.seat_statuses.contains_key(&seat_id) {
+            return;
+        }
+        self.engine
+            .apply_event(CompositorEvent::SeatAdded { seat_id });
+        let proxy =
+            self.river_status_manager
+                .get_river_seat_status(seat, qh, RiverSeatStatusData(seat_id));
+        self.seat_statuses.insert(seat_id, ActiveSeat { proxy });
+        debug!(seat_id = seat_id.0, "已绑定 zriver_seat_status_v1");
+    }
+
+    /// 归约 **Seat** 状态事件并按焦点变化标记受影响 **Bar** 重绘。
+    fn apply_seat_event(&mut self, event: CompositorEvent) {
+        let bar_output = self.active_bar.as_ref().map(|bar| bar.output_id);
+        let was_focused = bar_output.is_some_and(|id| self.engine.is_output_focused(id));
+        self.engine.apply_event(event);
+        let is_focused = bar_output.is_some_and(|id| self.engine.is_output_focused(id));
+        if (was_focused || is_focused)
+            && let Some(bar) = self.active_bar.as_mut()
+        {
+            bar.dirty = true;
+        }
+    }
 }
 
 /// 重新加载配置并更新 `BarEngine`；若加载或校验失败，保持原配置不变。
@@ -458,6 +508,57 @@ impl Dispatch2<ZriverOutputStatusV1, WeirApp> for RiverOutputStatusData {
             bar.dirty = true;
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RiverSeatStatusData(SeatId);
+
+impl Dispatch2<ZriverSeatStatusV1, WeirApp> for RiverSeatStatusData {
+    fn event(
+        &self,
+        state: &mut WeirApp,
+        _proxy: &ZriverSeatStatusV1,
+        event: zriver_seat_status_v1::Event,
+        _conn: &Connection,
+        _qh: &QueueHandle<WeirApp>,
+    ) {
+        let seat_id = self.0;
+        let domain_event = match event {
+            zriver_seat_status_v1::Event::FocusedOutput { output } => {
+                let Some(output_id) = resolve_output_id(state, &output) else {
+                    return;
+                };
+                CompositorEvent::SeatFocusedOutput { seat_id, output_id }
+            }
+            zriver_seat_status_v1::Event::UnfocusedOutput { output } => {
+                let Some(output_id) = resolve_output_id(state, &output) else {
+                    return;
+                };
+                CompositorEvent::SeatUnfocusedOutput { seat_id, output_id }
+            }
+            zriver_seat_status_v1::Event::FocusedView { title } => {
+                CompositorEvent::SeatFocusedView { seat_id, title }
+            }
+            zriver_seat_status_v1::Event::Mode { name } => {
+                CompositorEvent::SeatMode { seat_id, name }
+            }
+        };
+
+        state.apply_seat_event(domain_event);
+    }
+}
+
+fn resolve_output_id(state: &WeirApp, output: &wl_output::WlOutput) -> Option<OutputId> {
+    output
+        .data::<OutputData>()
+        .map(|data| data.with_output_info(|info| OutputId(info.id)))
+        .or_else(|| {
+            state
+                .active_bar
+                .as_ref()
+                .filter(|bar| &bar.wl_output == output)
+                .map(|bar| bar.output_id)
+        })
 }
 
 impl CompositorHandler for WeirApp {
@@ -591,6 +692,41 @@ impl LayerShellHandler for WeirApp {
     }
 }
 
+impl SeatHandler for WeirApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.bind_seat_status(qh, &seat);
+    }
+
+    fn new_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        _capability: Capability,
+    ) {
+    }
+
+    fn remove_capability(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _seat: wl_seat::WlSeat,
+        _capability: Capability,
+    ) {
+    }
+
+    fn remove_seat(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        let seat_id = SeatId(seat.id().protocol_id());
+        self.seat_statuses.remove(&seat_id);
+        self.apply_seat_event(CompositorEvent::SeatRemoved { seat_id });
+        debug!(seat_id = seat_id.0, "已移除 Seat 及状态监听");
+    }
+}
+
 impl ShmHandler for WeirApp {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -602,7 +738,7 @@ impl ProvidesRegistryState for WeirApp {
         &mut self.registry_state
     }
 
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_registry!(WeirApp);
