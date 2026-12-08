@@ -134,7 +134,7 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
     Ok(())
 }
 
-/// 已挂载到首个可用 **Output** 的 **Bar** 实例状态。
+/// 已挂载到单个 **Output** 的 **Bar** 实例状态。
 struct ActiveBar {
     output_id: OutputId,
     wl_output: wl_output::WlOutput,
@@ -378,6 +378,7 @@ impl WeirApp {
             }
         }
 
+        let had_bars = !self.bars.is_empty();
         let qh = self.qh.clone();
         let known_outputs: Vec<_> = self.output_state.outputs().collect();
         for output in &known_outputs {
@@ -390,7 +391,7 @@ impl WeirApp {
             bar.height = new_height;
             bar.dirty = true;
         }
-        if !self.bars.is_empty()
+        if (had_bars || !self.bars.is_empty())
             && let Err(err) = self.conn.flush()
         {
             warn!("SIGHUP 重载后刷新 Wayland 请求队列失败: {err}");

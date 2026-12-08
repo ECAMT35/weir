@@ -140,6 +140,18 @@ impl BarEngine {
             .or_else(|| self.seats.values().next())
     }
 
+    fn update_seat_and_track_active(
+        &mut self,
+        seat_id: SeatId,
+        update: impl FnOnce(&mut SeatState),
+    ) {
+        let seat = self.seats.entry(seat_id).or_default();
+        update(seat);
+        if seat.focused_output.is_some() || self.last_active_seat.is_none() {
+            self.last_active_seat = Some(seat_id);
+        }
+    }
+
     /// 归约一条来自合成器的状态事件。
     pub fn apply_event(&mut self, event: CompositorEvent) {
         match event {
@@ -193,18 +205,14 @@ impl BarEngine {
                 }
             }
             CompositorEvent::SeatFocusedView { seat_id, title } => {
-                let seat = self.seats.entry(seat_id).or_default();
-                seat.focused_view = (!title.is_empty()).then_some(title);
-                if seat.focused_output.is_some() || self.last_active_seat.is_none() {
-                    self.last_active_seat = Some(seat_id);
-                }
+                self.update_seat_and_track_active(seat_id, |seat| {
+                    seat.focused_view = (!title.is_empty()).then_some(title);
+                });
             }
             CompositorEvent::SeatMode { seat_id, name } => {
-                let seat = self.seats.entry(seat_id).or_default();
-                seat.mode = (!name.is_empty()).then_some(name);
-                if seat.focused_output.is_some() || self.last_active_seat.is_none() {
-                    self.last_active_seat = Some(seat_id);
-                }
+                self.update_seat_and_track_active(seat_id, |seat| {
+                    seat.mode = (!name.is_empty()).then_some(name);
+                });
             }
         }
     }
@@ -290,17 +298,7 @@ impl BarEngine {
             |text, bounds| ModeSection { text, bounds },
         );
 
-        let default_status_fg = if focused {
-            self.config
-                .theme
-                .bar_focused_fg
-                .unwrap_or(self.config.theme.bar_fg)
-        } else {
-            self.config
-                .theme
-                .bar_unfocused_fg
-                .unwrap_or(self.config.theme.bar_fg)
-        };
+        let default_status_fg = self.config.theme.effective_bar_fg(focused);
 
         let status = if self.config.sections.status {
             self.status_line

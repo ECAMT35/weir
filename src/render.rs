@@ -80,8 +80,8 @@ impl BarRenderer {
                 height: frame.height,
             })?;
 
-        let bar_bg = effective_bar_bg(frame.focused, config);
-        let bar_fg = effective_bar_fg(frame.focused, config);
+        let bar_bg = config.theme.effective_bar_bg(frame.focused);
+        let bar_fg = config.theme.effective_bar_fg(frame.focused);
         pixmap.fill(to_skia_color(bar_bg));
 
         let line_height = self.primary_line_height(config);
@@ -381,22 +381,6 @@ fn build_attrs(config: &BarConfig) -> Attrs<'_> {
     match config.font_family.as_deref() {
         Some(family) if !family.is_empty() => base.family(Family::Name(family)),
         _ => base.family(Family::Monospace),
-    }
-}
-
-fn effective_bar_bg(focused: bool, config: &BarConfig) -> Color {
-    if focused {
-        config.theme.bar_focused_bg.unwrap_or(config.theme.bar_bg)
-    } else {
-        config.theme.bar_unfocused_bg.unwrap_or(config.theme.bar_bg)
-    }
-}
-
-fn effective_bar_fg(focused: bool, config: &BarConfig) -> Color {
-    if focused {
-        config.theme.bar_focused_fg.unwrap_or(config.theme.bar_fg)
-    } else {
-        config.theme.bar_unfocused_fg.unwrap_or(config.theme.bar_fg)
     }
 }
 

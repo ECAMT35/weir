@@ -230,6 +230,28 @@ impl Default for ThemeConfig {
     }
 }
 
+impl ThemeConfig {
+    /// 返回当前焦点状态对应的有效 **Bar** 背景色。
+    #[must_use]
+    pub fn effective_bar_bg(&self, focused: bool) -> Color {
+        if focused {
+            self.bar_focused_bg.unwrap_or(self.bar_bg)
+        } else {
+            self.bar_unfocused_bg.unwrap_or(self.bar_bg)
+        }
+    }
+
+    /// 返回当前焦点状态对应的有效 **Bar** 前景色。
+    #[must_use]
+    pub fn effective_bar_fg(&self, focused: bool) -> Color {
+        if focused {
+            self.bar_focused_fg.unwrap_or(self.bar_fg)
+        } else {
+            self.bar_unfocused_fg.unwrap_or(self.bar_fg)
+        }
+    }
+}
+
 /// **Bar** 在 **Output** 上的停靠位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BarPosition {
