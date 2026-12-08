@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::model::{
     BarConfig, BarFrame, CompositorEvent, LayoutSection, OutputId, Rect, StatusEofPolicy,
-    StatusSection, StatusSegmentSlice, TagMask, TagNumber, TagSlot, TagVisualState,
+    StatusSection, TagMask, TagNumber, TagSlot, TagVisualState,
 };
 use crate::status_markup::scan_status_segments;
 
@@ -192,14 +192,14 @@ impl BarEngine {
                         text,
                         self.config.theme.bar_fg,
                         self.config.status_markup,
-                        |start, end, fg, bg| {
-                            let seg_text = &text[start..end];
+                        |slice| {
+                            let seg_text = &text[slice.start..slice.end];
                             text_width = text_width.saturating_add(
                                 layout_cursor
                                     .measurer
                                     .measure_text_width(seg_text, &self.config),
                             );
-                            segment_slices.push(StatusSegmentSlice { start, end, fg, bg });
+                            segment_slices.push(slice);
                         },
                     );
                     if segment_slices.is_empty() {

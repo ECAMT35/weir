@@ -3,23 +3,33 @@
 //! 仅识别 `^fg(#rrggbb[aa])`、`^bg(#rrggbb[aa])`、`^d` 与 `^^`；
 //! 遵守安全边界，绝不解析或执行 `^ca(...)` 等任何内嵌命令。
 
-use crate::model::{Color, StatusSegment};
+use crate::model::{Color, StatusSegmentSlice};
 
-/// 单遍扫描 **StatusLine** 并切分为零额外中间字符串分配的 **StatusSegment** 列表。
-///
-/// 当 `markup_enabled` 为 `false` 时，整行非空文本将作为单个默认样式片段原样返回。
+#[cfg(test)]
+use crate::model::StatusSegment;
+
+/// 合法内联样式指令。
+#[derive(Debug, Clone, Copy)]
+enum MarkupDirective {
+    Reset,
+    Fg(Color),
+    Bg(Color),
+}
+
+/// 单遍扫描 **StatusLine** 并切分为零额外中间字符串分配的 **StatusSegment** 列表（仅测试直接验证零拷贝切片）。
+#[cfg(test)]
 #[must_use]
-pub fn parse_status_segments<'a>(
+fn parse_status_segments<'a>(
     line: &'a str,
     default_fg: Color,
     markup_enabled: bool,
 ) -> Vec<StatusSegment<'a>> {
     let mut segments = Vec::new();
-    scan_status_segments(line, default_fg, markup_enabled, |start, end, fg, bg| {
+    scan_status_segments(line, default_fg, markup_enabled, |slice| {
         segments.push(StatusSegment {
-            text: &line[start..end],
-            fg,
-            bg,
+            text: &line[slice.start..slice.end],
+            fg: slice.fg,
+            bg: slice.bg,
         });
     });
     segments
@@ -30,13 +40,18 @@ pub(crate) fn scan_status_segments(
     line: &str,
     default_fg: Color,
     markup_enabled: bool,
-    mut on_segment: impl FnMut(usize, usize, Color, Option<Color>),
+    mut on_segment: impl FnMut(StatusSegmentSlice),
 ) {
     if line.is_empty() {
         return;
     }
     if !markup_enabled {
-        on_segment(0, line.len(), default_fg, None);
+        on_segment(StatusSegmentSlice {
+            start: 0,
+            end: line.len(),
+            fg: default_fg,
+            bg: None,
+        });
         return;
     }
 
@@ -51,29 +66,31 @@ pub(crate) fn scan_status_segments(
 
         if rest.starts_with("^^") {
             // 将第一个 `^` 并入当前字面切片并输出，跳过第二个 `^` 以实现零分配反转义。
-            on_segment(run_start, caret + 1, fg, bg);
+            on_segment(StatusSegmentSlice {
+                start: run_start,
+                end: caret + 1,
+                fg,
+                bg,
+            });
             pos = caret + 2;
             run_start = pos;
-        } else if rest.starts_with("^d") {
+        } else if let Some((directive, consumed)) = parse_directive(rest) {
             if caret > run_start {
-                on_segment(run_start, caret, fg, bg);
+                on_segment(StatusSegmentSlice {
+                    start: run_start,
+                    end: caret,
+                    fg,
+                    bg,
+                });
             }
-            fg = default_fg;
-            bg = None;
-            pos = caret + 2;
-            run_start = pos;
-        } else if let Some((next_fg, consumed)) = parse_color_directive(rest, "^fg(") {
-            if caret > run_start {
-                on_segment(run_start, caret, fg, bg);
+            match directive {
+                MarkupDirective::Reset => {
+                    fg = default_fg;
+                    bg = None;
+                }
+                MarkupDirective::Fg(next_fg) => fg = next_fg,
+                MarkupDirective::Bg(next_bg) => bg = Some(next_bg),
             }
-            fg = next_fg;
-            pos = caret + consumed;
-            run_start = pos;
-        } else if let Some((next_bg, consumed)) = parse_color_directive(rest, "^bg(") {
-            if caret > run_start {
-                on_segment(run_start, caret, fg, bg);
-            }
-            bg = Some(next_bg);
             pos = caret + consumed;
             run_start = pos;
         } else {
@@ -83,8 +100,27 @@ pub(crate) fn scan_status_segments(
     }
 
     if run_start < line.len() {
-        on_segment(run_start, line.len(), fg, bg);
+        on_segment(StatusSegmentSlice {
+            start: run_start,
+            end: line.len(),
+            fg,
+            bg,
+        });
     }
+}
+
+/// 解析位于 `rest` 开头的内联样式指令，返回 `(指令, 消耗字节数)`。
+fn parse_directive(rest: &str) -> Option<(MarkupDirective, usize)> {
+    if rest.starts_with("^d") {
+        return Some((MarkupDirective::Reset, 2));
+    }
+    if let Some((color, consumed)) = parse_color_directive(rest, "^fg(") {
+        return Some((MarkupDirective::Fg(color), consumed));
+    }
+    if let Some((color, consumed)) = parse_color_directive(rest, "^bg(") {
+        return Some((MarkupDirective::Bg(color), consumed));
+    }
+    None
 }
 
 /// 尝试从 `rest` 开头解析 `<prefix>#rrggbb)` 或 `<prefix>#rrggbbaa)`，返回 `(颜色, 消耗字节数)`。

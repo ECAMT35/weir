@@ -8,6 +8,26 @@ fn argb_le_bytes(color: Color) -> [u8; 4] {
     [color.b, color.g, color.r, color.a]
 }
 
+fn rect_has_pixel_matching(
+    buf: &[u8],
+    stride_width: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    mut pred: impl FnMut([u8; 4]) -> bool,
+) -> bool {
+    for py in y..(y + h) {
+        for px in x..(x + w) {
+            let idx = ((py * stride_width + px) * 4) as usize;
+            if pred([buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn rect_has_non_uniform_or_different_pixels(
     buf: &[u8],
     stride_width: u32,
@@ -17,15 +37,7 @@ fn rect_has_non_uniform_or_different_pixels(
     h: u32,
     bg: [u8; 4],
 ) -> bool {
-    for py in y..(y + h) {
-        for px in x..(x + w) {
-            let idx = ((py * stride_width + px) * 4) as usize;
-            if buf[idx..idx + 4] != bg {
-                return true;
-            }
-        }
-    }
-    false
+    rect_has_pixel_matching(buf, stride_width, x, y, w, h, |px| px != bg)
 }
 
 #[test]
@@ -252,21 +264,15 @@ fn renders_inline_markup_segments_with_fg_and_local_bg_blocks() {
     let ok_top_idx = ((content_x + ok_w / 2) * 4) as usize;
     assert_eq!(&pixels[ok_top_idx..ok_top_idx + 4], &bar_bg);
 
-    let mut saw_green_fg = false;
-    for py in 0..height {
-        for px in content_x..(content_x + ok_w) {
-            let idx = ((py * width + px) * 4) as usize;
-            let [b, g, r, _a] = [
-                pixels[idx],
-                pixels[idx + 1],
-                pixels[idx + 2],
-                pixels[idx + 3],
-            ];
-            if g > r && g > b {
-                saw_green_fg = true;
-            }
-        }
-    }
+    let saw_green_fg = rect_has_pixel_matching(
+        &pixels,
+        width,
+        content_x,
+        0,
+        ok_w,
+        height,
+        |[b, g, r, _]| g > r && g > b,
+    );
     assert!(
         saw_green_fg,
         "OK segment should rasterize green foreground pixels"
@@ -277,21 +283,15 @@ fn renders_inline_markup_segments_with_fg_and_local_bg_blocks() {
     let err_top_idx = (err_mid_x * 4) as usize;
     assert_eq!(&pixels[err_top_idx..err_top_idx + 4], &local_bg);
 
-    let mut saw_white_fg_on_red_bg = false;
-    for py in 0..height {
-        for px in err_start_x..(err_start_x + err_w) {
-            let idx = ((py * width + px) * 4) as usize;
-            let [b, g, r, _a] = [
-                pixels[idx],
-                pixels[idx + 1],
-                pixels[idx + 2],
-                pixels[idx + 3],
-            ];
-            if r > 200 && g > 100 && b > 100 {
-                saw_white_fg_on_red_bg = true;
-            }
-        }
-    }
+    let saw_white_fg_on_red_bg = rect_has_pixel_matching(
+        &pixels,
+        width,
+        err_start_x,
+        0,
+        err_w,
+        height,
+        |[b, g, r, _]| r > 200 && g > 100 && b > 100,
+    );
     assert!(
         saw_white_fg_on_red_bg,
         "ERR segment should rasterize white glyphs on local red background"

@@ -8,7 +8,7 @@ pub mod model;
 pub(crate) mod protocol;
 pub mod render;
 pub mod status_input;
-pub mod status_markup;
+pub(crate) mod status_markup;
 pub(crate) mod wayland;
 
 use std::path::PathBuf;
