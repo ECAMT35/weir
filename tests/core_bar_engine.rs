@@ -798,3 +798,282 @@ fn preserves_tags_and_avoids_overlap_or_overflow_on_extreme_narrow_bars() {
     assert!(ultra_narrow.title.is_none());
     assert!(ultra_narrow.status.is_none());
 }
+
+#[test]
+fn filters_outputs_by_allowlist_denylist_and_cli_override() {
+    use weir::model::OutputFilterConfig;
+
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let out_dp = OutputId(1);
+    let out_hdmi = OutputId(2);
+    let out_edp = OutputId(3);
+    let out_unnamed = OutputId(4);
+
+    // 1. 配置白名单 + 黑名单：黑名单优先级高于白名单；未命名 Output 不匹配白名单
+    let cfg = BarConfig {
+        outputs: OutputFilterConfig {
+            include: vec!["DP-1".into(), "HDMI-A-1".into()],
+            exclude: vec!["HDMI-A-1".into()],
+        },
+        ..BarConfig::default()
+    };
+
+    let mut engine = BarEngine::new(cfg);
+    for id in [out_dp, out_hdmi, out_edp, out_unnamed] {
+        engine.apply_event(CompositorEvent::OutputAdded { output_id: id });
+    }
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out_dp,
+        name: Some("DP-1".into()),
+    });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out_hdmi,
+        name: Some("HDMI-A-1".into()),
+    });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out_edp,
+        name: Some("eDP-1".into()),
+    });
+
+    assert!(engine.is_output_allowed(out_dp));
+    assert!(!engine.is_output_allowed(out_hdmi));
+    assert!(!engine.is_output_allowed(out_edp));
+    assert!(!engine.is_output_allowed(out_unnamed));
+
+    assert!(engine.build_frame(out_dp, 800, 26, &mut measurer).is_some());
+    assert!(
+        engine
+            .build_frame(out_hdmi, 800, 26, &mut measurer)
+            .is_none()
+    );
+    assert!(
+        engine
+            .build_frame(out_edp, 800, 26, &mut measurer)
+            .is_none()
+    );
+    assert!(
+        engine
+            .build_frame(out_unnamed, 800, 26, &mut measurer)
+            .is_none()
+    );
+
+    // 2. 运行期热更新 OutputName 后应立即重新允许或过滤
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out_unnamed,
+        name: Some("DP-1".into()),
+    });
+    assert!(engine.is_output_allowed(out_unnamed));
+    assert!(
+        engine
+            .build_frame(out_unnamed, 800, 26, &mut measurer)
+            .is_some()
+    );
+
+    // 3. CLI --output 覆写配置过滤（即使配置了黑名单也按 CLI 白名单生效）
+    engine.set_output_override(vec!["HDMI-A-1".into(), "eDP-1".into()]);
+    assert!(!engine.is_output_allowed(out_dp));
+    assert!(engine.is_output_allowed(out_hdmi));
+    assert!(engine.is_output_allowed(out_edp));
+    assert!(engine.build_frame(out_dp, 800, 26, &mut measurer).is_none());
+    assert!(
+        engine
+            .build_frame(out_hdmi, 800, 26, &mut measurer)
+            .is_some()
+    );
+    assert!(
+        engine
+            .build_frame(out_edp, 800, 26, &mut measurer)
+            .is_some()
+    );
+
+    // 4. 清空 CLI 覆写并热重载为仅黑名单配置：未命名与非黑名单 Output 均允许
+    engine.set_output_override(Vec::new());
+    let deny_only_cfg = BarConfig {
+        outputs: OutputFilterConfig {
+            include: Vec::new(),
+            exclude: vec!["eDP-1".into()],
+        },
+        ..BarConfig::default()
+    };
+    engine.update_config(deny_only_cfg);
+    assert!(engine.is_output_allowed(out_dp));
+    assert!(engine.is_output_allowed(out_hdmi));
+    assert!(!engine.is_output_allowed(out_edp));
+}
+
+#[test]
+fn differentiates_multi_output_multi_seat_focus_supports_mirror_and_cleans_hotplug() {
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let out_a = OutputId(1);
+    let out_b = OutputId(2);
+    let out_c = OutputId(3);
+    let out_d = OutputId(4);
+    let seat_1 = SeatId(10);
+    let seat_2 = SeatId(20);
+
+    let mut engine = BarEngine::new(BarConfig::default());
+    for (id, name, tag_idx, layout) in [
+        (out_a, "DP-1", 0u8, "rivertile"),
+        (out_b, "HDMI-A-1", 2u8, "rivercarro"),
+        (out_c, "eDP-1", 4u8, "monocle"),
+    ] {
+        engine.apply_event(CompositorEvent::OutputAdded { output_id: id });
+        engine.apply_event(CompositorEvent::OutputName {
+            output_id: id,
+            name: Some(name.into()),
+        });
+        engine.apply_event(CompositorEvent::OutputFocusedTags {
+            output_id: id,
+            tags: TagMask(1 << tag_idx),
+        });
+        engine.apply_event(CompositorEvent::OutputLayoutName {
+            output_id: id,
+            name: Some(layout.into()),
+        });
+    }
+    engine.update_status_line("CPU 42%");
+
+    // Seat 1 聚焦 out_a，Seat 2 聚焦 out_b，out_c 无焦点
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat_1,
+        output_id: out_a,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat_1,
+        name: "normal".into(),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat_1,
+        title: "Alacritty".into(),
+    });
+
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat_2,
+        output_id: out_b,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat_2,
+        name: "resize".into(),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat_2,
+        title: "Neovim".into(),
+    });
+
+    // 1. 默认关闭 mirror_focus：各 Bar 展示自身 Tag/Layout 并镜像 StatusLine，仅焦点 Output 展示对应 Seat 的 Mode 与标题
+    let fa = engine
+        .build_frame(out_a, 1280, 26, &mut measurer)
+        .expect("out_a frame");
+    let fb = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("out_b frame");
+    let fc = engine
+        .build_frame(out_c, 1280, 26, &mut measurer)
+        .expect("out_c frame");
+
+    assert!(fa.focused);
+    assert_eq!(fa.tags[0].state, TagVisualState::Focused);
+    assert_eq!(
+        fa.layout.as_ref().map(|l| l.text.as_str()),
+        Some("rivertile")
+    );
+    assert_eq!(fa.mode.as_ref().map(|m| m.text.as_str()), Some("normal"));
+    assert_eq!(
+        fa.title.as_ref().map(|t| t.text.as_str()),
+        Some("Alacritty")
+    );
+    assert_eq!(fa.status.as_ref().map(|s| s.text.as_str()), Some("CPU 42%"));
+
+    assert!(fb.focused);
+    assert_eq!(fb.tags[2].state, TagVisualState::Focused);
+    assert_eq!(
+        fb.layout.as_ref().map(|l| l.text.as_str()),
+        Some("rivercarro")
+    );
+    assert_eq!(fb.mode.as_ref().map(|m| m.text.as_str()), Some("resize"));
+    assert_eq!(fb.title.as_ref().map(|t| t.text.as_str()), Some("Neovim"));
+    assert_eq!(fb.status.as_ref().map(|s| s.text.as_str()), Some("CPU 42%"));
+
+    assert!(!fc.focused);
+    assert_eq!(fc.tags[4].state, TagVisualState::Focused);
+    assert_eq!(fc.layout.as_ref().map(|l| l.text.as_str()), Some("monocle"));
+    assert!(fc.mode.is_none());
+    assert!(fc.title.is_none());
+    assert_eq!(fc.status.as_ref().map(|s| s.text.as_str()), Some("CPU 42%"));
+
+    // 2. 开启 mirror_focus：非焦点 out_c 保持 focused=false 与自身 Tag/Layout，同时镜像当前活动 Seat 的 Mode 与标题
+    let mirror_cfg = BarConfig {
+        mirror_focus: true,
+        ..BarConfig::default()
+    };
+    engine.update_config(mirror_cfg);
+
+    let ma = engine
+        .build_frame(out_a, 1280, 26, &mut measurer)
+        .expect("mirrored out_a");
+    let mb = engine
+        .build_frame(out_b, 1280, 26, &mut measurer)
+        .expect("mirrored out_b");
+    let mc = engine
+        .build_frame(out_c, 1280, 26, &mut measurer)
+        .expect("mirrored out_c");
+
+    assert!(ma.focused);
+    assert_eq!(ma.mode.as_ref().map(|m| m.text.as_str()), Some("normal"));
+    assert_eq!(
+        ma.title.as_ref().map(|t| t.text.as_str()),
+        Some("Alacritty")
+    );
+
+    assert!(mb.focused);
+    assert_eq!(mb.mode.as_ref().map(|m| m.text.as_str()), Some("resize"));
+    assert_eq!(mb.title.as_ref().map(|t| t.text.as_str()), Some("Neovim"));
+
+    assert!(!mc.focused);
+    assert_eq!(mc.tags[4].state, TagVisualState::Focused);
+    assert_eq!(mc.layout.as_ref().map(|l| l.text.as_str()), Some("monocle"));
+    assert_eq!(mc.mode.as_ref().map(|m| m.text.as_str()), Some("resize"));
+    assert_eq!(mc.title.as_ref().map(|t| t.text.as_str()), Some("Neovim"));
+
+    // 3. 热拔出 out_b 后清理其状态与 Seat 2 焦点归属；镜像回退至仍持有焦点的 Seat 1
+    engine.apply_event(CompositorEvent::OutputRemoved { output_id: out_b });
+    assert!(engine.build_frame(out_b, 1280, 26, &mut measurer).is_none());
+
+    let mc_after_unplug = engine
+        .build_frame(out_c, 1280, 26, &mut measurer)
+        .expect("out_c after out_b unplug");
+    assert!(!mc_after_unplug.focused);
+    assert_eq!(
+        mc_after_unplug.mode.as_ref().map(|m| m.text.as_str()),
+        Some("normal")
+    );
+    assert_eq!(
+        mc_after_unplug.title.as_ref().map(|t| t.text.as_str()),
+        Some("Alacritty")
+    );
+
+    // 4. 热插入新 Output out_d：立即共享 StatusLine 并可接收焦点迁移
+    engine.update_config(BarConfig::default());
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out_d });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: out_d,
+        name: Some("DP-2".into()),
+    });
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: out_d,
+        tags: TagMask(1 << 1),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat_2,
+        output_id: out_d,
+    });
+
+    let fd = engine
+        .build_frame(out_d, 1280, 26, &mut measurer)
+        .expect("hotplugged out_d frame");
+    assert!(fd.focused);
+    assert_eq!(fd.tags[1].state, TagVisualState::Focused);
+    assert_eq!(fd.mode.as_ref().map(|m| m.text.as_str()), Some("resize"));
+    assert_eq!(fd.title.as_ref().map(|t| t.text.as_str()), Some("Neovim"));
+    assert_eq!(fd.status.as_ref().map(|s| s.text.as_str()), Some("CPU 42%"));
+}

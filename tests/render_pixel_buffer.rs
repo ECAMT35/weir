@@ -462,3 +462,91 @@ fn renders_seat_mode_and_truncated_unicode_title_without_overwriting_status() {
         bar_bg,
     ));
 }
+
+#[test]
+fn differentiates_focused_and_unfocused_bar_pixels_and_applies_theme_overrides() {
+    let mut config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    let height = renderer.bar_height(&config);
+    let width = 640u32;
+
+    let out_focused = OutputId(1);
+    let out_unfocused = OutputId(2);
+    let seat = SeatId(1);
+
+    let mut engine = BarEngine::new(config.clone());
+    for output_id in [out_focused, out_unfocused] {
+        engine.apply_event(CompositorEvent::OutputAdded { output_id });
+        engine.apply_event(CompositorEvent::OutputFocusedTags {
+            output_id,
+            tags: TagMask(1 << 0),
+        });
+    }
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: out_focused,
+    });
+
+    // 1. 默认主题：焦点 Output 的激活 Tag 使用 tag_focused，非焦点 Output 使用 tag_unfocused
+    let focused_frame = engine
+        .build_frame(out_focused, width, height, &mut renderer)
+        .expect("focused frame");
+    let unfocused_frame = engine
+        .build_frame(out_unfocused, width, height, &mut renderer)
+        .expect("unfocused frame");
+    assert!(focused_frame.focused);
+    assert!(!unfocused_frame.focused);
+
+    let focused_pixels = renderer
+        .render_argb8888(&focused_frame, &config)
+        .expect("render focused");
+    let unfocused_pixels = renderer
+        .render_argb8888(&unfocused_frame, &config)
+        .expect("render unfocused");
+
+    let focused_tag1 = &focused_frame.tags[0].bounds;
+    let unfocused_tag1 = &unfocused_frame.tags[0].bounds;
+    assert_eq!(
+        &focused_pixels[0..4],
+        &argb_le_bytes(config.theme.tag_focused.bg)
+    );
+    assert_eq!(
+        &unfocused_pixels[0..4],
+        &argb_le_bytes(config.theme.tag_unfocused.bg)
+    );
+    assert_ne!(
+        &focused_pixels[0..4],
+        &unfocused_pixels[0..4],
+        "focused and unfocused bars should distinguish active tag pixels"
+    );
+    assert!(rect_has_non_uniform_or_different_pixels(
+        &unfocused_pixels,
+        width,
+        unfocused_tag1.x as u32,
+        unfocused_tag1.y as u32,
+        unfocused_tag1.width,
+        unfocused_tag1.height,
+        argb_le_bytes(config.theme.bar_bg),
+    ));
+    let _ = focused_tag1;
+
+    // 2. 自定义 bar_focused_bg / bar_unfocused_bg 时，各自空白背景区域按对应主题着色
+    config.theme.bar_focused_bg = Some(Color::rgb(0x20, 0x30, 0x40));
+    config.theme.bar_unfocused_bg = Some(Color::rgb(0x10, 0x12, 0x18));
+    let custom_focused = renderer
+        .render_argb8888(&focused_frame, &config)
+        .expect("render custom focused");
+    let custom_unfocused = renderer
+        .render_argb8888(&unfocused_frame, &config)
+        .expect("render custom unfocused");
+
+    let right_edge_idx = ((width - 1) * 4) as usize;
+    assert_eq!(
+        &custom_focused[right_edge_idx..right_edge_idx + 4],
+        &argb_le_bytes(Color::rgb(0x20, 0x30, 0x40))
+    );
+    assert_eq!(
+        &custom_unfocused[right_edge_idx..right_edge_idx + 4],
+        &argb_le_bytes(Color::rgb(0x10, 0x12, 0x18))
+    );
+}

@@ -177,8 +177,18 @@ pub struct ThemeConfig {
     pub bar_bg: Color,
     /// 默认前景色（用于 **Layout** 等常规文本）。
     pub bar_fg: Color,
-    /// `Focused` 状态 **Tag** 配色。
+    /// 持有焦点的 **Bar** 背景色覆写（`None` 时沿用 `bar_bg`）。
+    pub bar_focused_bg: Option<Color>,
+    /// 持有焦点的 **Bar** 前景色覆写（`None` 时沿用 `bar_fg`）。
+    pub bar_focused_fg: Option<Color>,
+    /// 未持有焦点的 **Bar** 背景色覆写（`None` 时沿用 `bar_bg`）。
+    pub bar_unfocused_bg: Option<Color>,
+    /// 未持有焦点的 **Bar** 前景色覆写（`None` 时沿用 `bar_fg`）。
+    pub bar_unfocused_fg: Option<Color>,
+    /// 焦点 **Output** 上 `Focused` 状态 **Tag** 配色。
     pub tag_focused: StylePair,
+    /// 非焦点 **Output** 上 `Focused` 状态 **Tag** 配色。
+    pub tag_unfocused: StylePair,
     /// `Occupied` 状态 **Tag** 配色。
     pub tag_occupied: StylePair,
     /// `Urgent` 状态 **Tag** 配色。
@@ -192,9 +202,17 @@ impl Default for ThemeConfig {
         Self {
             bar_bg: Color::rgb(0x1a, 0x1b, 0x26),
             bar_fg: Color::rgb(0xc0, 0xca, 0xf5),
+            bar_focused_bg: None,
+            bar_focused_fg: None,
+            bar_unfocused_bg: None,
+            bar_unfocused_fg: None,
             tag_focused: StylePair {
                 fg: Color::rgb(0x1a, 0x1b, 0x26),
                 bg: Color::rgb(0x7a, 0xa2, 0xf7),
+            },
+            tag_unfocused: StylePair {
+                fg: Color::rgb(0xc0, 0xca, 0xf5),
+                bg: Color::rgb(0x3b, 0x42, 0x61),
             },
             tag_occupied: StylePair {
                 fg: Color::rgb(0xc0, 0xca, 0xf5),
@@ -272,6 +290,31 @@ pub enum StatusEofPolicy {
     Retain,
 }
 
+/// **Output** 过滤规则（按 Wayland `wl_output` 名称匹配）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OutputFilterConfig {
+    /// 允许挂载 **Bar** 的 **Output** 名称白名单（为空表示不限制白名单）。
+    pub include: Vec<String>,
+    /// 禁止挂载 **Bar** 的 **Output** 名称黑名单（优先级高于白名单）。
+    pub exclude: Vec<String>,
+}
+
+impl OutputFilterConfig {
+    /// 判断给定名称的 **Output** 是否允许挂载 **Bar**。
+    #[must_use]
+    pub fn allows(&self, name: Option<&str>) -> bool {
+        if let Some(output_name) = name
+            && self.exclude.iter().any(|item| item == output_name)
+        {
+            return false;
+        }
+        if self.include.is_empty() {
+            return true;
+        }
+        name.is_some_and(|output_name| self.include.iter().any(|item| item == output_name))
+    }
+}
+
 /// `Weir` 运行时配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarConfig {
@@ -295,6 +338,10 @@ pub struct BarConfig {
     pub tag_labels: Vec<String>,
     /// 是否隐藏空闲的默认 **Tag**。
     pub hide_empty_tags: bool,
+    /// **Output** 白名单/黑名单过滤规则。
+    pub outputs: OutputFilterConfig,
+    /// 是否在所有 **Bar** 上全局镜像展示当前焦点的 **Mode** 与窗口标题。
+    pub mirror_focus: bool,
     /// 可选的命名管道（FIFO）输入路径（`None` 时从 `stdin` 读取 **StatusLine**）。
     pub fifo: Option<PathBuf>,
     /// `stdin` 到达 EOF 或 FIFO 写端关闭后对 **StatusLine** 的处理策略。
@@ -320,6 +367,8 @@ impl Default for BarConfig {
             section_padding_x: 10,
             tag_labels: (1..=9).map(|n| n.to_string()).collect(),
             hide_empty_tags: false,
+            outputs: OutputFilterConfig::default(),
+            mirror_focus: false,
             fifo: None,
             status_eof: StatusEofPolicy::Clear,
             status_markup: true,
@@ -336,6 +385,13 @@ pub enum CompositorEvent {
     OutputAdded {
         /// **Output** 标识。
         output_id: OutputId,
+    },
+    /// 更新某个 **Output** 的可读名称（对应 `wl_output.name`）。
+    OutputName {
+        /// **Output** 标识。
+        output_id: OutputId,
+        /// 输出名称（例如 `DP-1`、`HDMI-A-1`）。
+        name: Option<String>,
     },
     /// 某个 **Output** 已移除。
     OutputRemoved {

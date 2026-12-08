@@ -22,6 +22,8 @@ pub struct RunOptions {
     pub config: Option<PathBuf>,
     /// 可选命名管道（FIFO）路径，优先于配置文件中的 `fifo` 字段。
     pub fifo: Option<PathBuf>,
+    /// 可选 **Output** 名称过滤白名单（非空时优先于配置文件中的输出过滤规则）。
+    pub outputs: Vec<String>,
 }
 
 /// 使用指定启动参数运行 `Weir` 主循环。
@@ -34,6 +36,7 @@ pub fn run_with_config_path(config_path: Option<PathBuf>) -> Result<(), WeirErro
     run_with_options(RunOptions {
         config: config_path,
         fifo: None,
+        outputs: Vec::new(),
     })
 }
 

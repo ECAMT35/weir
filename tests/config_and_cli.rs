@@ -308,3 +308,76 @@ fn parses_status_markup_toggle_with_default_enabled() {
         Err(WeirError::ConfigParse { .. })
     ));
 }
+
+#[test]
+fn parses_and_validates_output_filters_mirror_focus_and_focus_theme() {
+    use clap::Parser;
+    use weir::cli::CliArgs;
+
+    let defaults = BarConfig::default();
+    assert!(defaults.outputs.include.is_empty());
+    assert!(defaults.outputs.exclude.is_empty());
+    assert!(!defaults.mirror_focus);
+    assert_ne!(defaults.theme.tag_focused, defaults.theme.tag_unfocused);
+    assert_eq!(defaults.theme.bar_focused_bg, None);
+    assert_eq!(defaults.theme.bar_focused_fg, None);
+    assert_eq!(defaults.theme.bar_unfocused_bg, None);
+    assert_eq!(defaults.theme.bar_unfocused_fg, None);
+
+    let toml = r##"
+outputs = ["DP-1", "HDMI-A-1"]
+exclude_outputs = ["eDP-1"]
+mirror_focus = true
+
+[theme]
+bar_focused_bg = "#24283b"
+bar_focused_fg = "#ffffff"
+bar_unfocused_bg = "#16161e"
+bar_unfocused_fg = "#787c99"
+tag_unfocused = { fg = "#a9b1d6", bg = "#414868" }
+"##;
+
+    let cfg = parse_config_str(toml).expect("valid multi-output config should parse");
+    assert_eq!(cfg.outputs.include, vec!["DP-1", "HDMI-A-1"]);
+    assert_eq!(cfg.outputs.exclude, vec!["eDP-1"]);
+    assert!(cfg.mirror_focus);
+    assert_eq!(cfg.theme.bar_focused_bg, Some(Color::rgb(0x24, 0x28, 0x3b)));
+    assert_eq!(cfg.theme.bar_focused_fg, Some(Color::rgb(0xff, 0xff, 0xff)));
+    assert_eq!(
+        cfg.theme.bar_unfocused_bg,
+        Some(Color::rgb(0x16, 0x16, 0x1e))
+    );
+    assert_eq!(
+        cfg.theme.bar_unfocused_fg,
+        Some(Color::rgb(0x78, 0x7c, 0x99))
+    );
+    assert_eq!(cfg.theme.tag_unfocused.fg, Color::rgb(0xa9, 0xb1, 0xd6));
+    assert_eq!(cfg.theme.tag_unfocused.bg, Color::rgb(0x41, 0x48, 0x68));
+
+    // 空 outputs 白名单与空白输出名应被拒绝
+    assert!(matches!(
+        parse_config_str("outputs = []\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("outputs = [\"DP-1\", \"  \"]\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("exclude_outputs = [\"\"]\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("mirror_focus = \"yes\"\n"),
+        Err(WeirError::ConfigParse { .. })
+    ));
+
+    // CLI --output 支持重复传入与逗号分隔
+    let parsed_repeat = CliArgs::try_parse_from(["weir", "--output", "DP-1", "--output", "eDP-1"])
+        .expect("repeated --output flags should parse");
+    assert_eq!(parsed_repeat.output, vec!["DP-1", "eDP-1"]);
+
+    let parsed_csv = CliArgs::try_parse_from(["weir", "--output", "DP-1,HDMI-A-1"])
+        .expect("comma-delimited --output flag should parse");
+    assert_eq!(parsed_csv.output, vec!["DP-1", "HDMI-A-1"]);
+}

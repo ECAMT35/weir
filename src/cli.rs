@@ -20,6 +20,10 @@ pub struct CliArgs {
     #[arg(long, value_name = "PATH")]
     pub fifo: Option<PathBuf>,
 
+    /// 仅在指定名称的 **Output** 上挂载 **Bar**（可重复传入或逗号分隔，优先于配置输出过滤）。
+    #[arg(long, value_name = "NAME", value_delimiter = ',')]
+    pub output: Vec<String>,
+
     /// 在不连接 Wayland 的情况下校验配置并退出。
     #[arg(long)]
     pub check_config: bool,

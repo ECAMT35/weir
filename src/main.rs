@@ -25,6 +25,7 @@ fn main() -> anyhow::Result<()> {
     init_tracing(args.verbose);
 
     if args.check_config {
+        weir::config::validate_output_names("--output", &args.output)?;
         let cfg = weir::config::load_config(args.config.as_deref())?;
         info!(
             position = ?cfg.position,
@@ -37,6 +38,7 @@ fn main() -> anyhow::Result<()> {
     weir::run_with_options(RunOptions {
         config: args.config,
         fifo: args.fifo,
+        outputs: args.output,
     })?;
     Ok(())
 }

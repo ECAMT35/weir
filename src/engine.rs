@@ -17,6 +17,7 @@ pub trait TextMeasurer {
 /// 单个 **Output** 的合成器状态快照。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct OutputState {
+    name: Option<String>,
     focused_tags: TagMask,
     occupied_tags: TagMask,
     urgent_tags: TagMask,
@@ -35,8 +36,10 @@ struct SeatState {
 #[derive(Debug)]
 pub struct BarEngine {
     config: BarConfig,
+    output_override: Vec<String>,
     outputs: HashMap<OutputId, OutputState>,
     seats: BTreeMap<SeatId, SeatState>,
+    last_active_seat: Option<SeatId>,
     status_line: Option<String>,
 }
 
@@ -46,10 +49,30 @@ impl BarEngine {
     pub fn new(config: BarConfig) -> Self {
         Self {
             config,
+            output_override: Vec::new(),
             outputs: HashMap::new(),
             seats: BTreeMap::new(),
+            last_active_seat: None,
             status_line: None,
         }
+    }
+
+    /// 设置 CLI `--output` 覆写白名单（非空时优先于配置中的白名单/黑名单过滤规则）。
+    pub fn set_output_override(&mut self, outputs: Vec<String>) {
+        self.output_override = outputs;
+    }
+
+    /// 判断指定 **Output** 是否已注册且通过当前生效的输出过滤规则。
+    #[must_use]
+    pub fn is_output_allowed(&self, output_id: OutputId) -> bool {
+        let Some(state) = self.outputs.get(&output_id) else {
+            return false;
+        };
+        let name = state.name.as_deref();
+        if !self.output_override.is_empty() {
+            return name.is_some_and(|n| self.output_override.iter().any(|item| item == n));
+        }
+        self.config.outputs.allows(name)
     }
 
     /// 返回当前生效配置。
@@ -104,11 +127,27 @@ impl BarEngine {
             .find(|seat| seat.focused_output == Some(output_id))
     }
 
+    fn mirror_seat(&self) -> Option<&SeatState> {
+        self.last_active_seat
+            .and_then(|id| self.seats.get(&id))
+            .filter(|seat| seat.focused_output.is_some())
+            .or_else(|| {
+                self.seats
+                    .values()
+                    .find(|seat| seat.focused_output.is_some())
+            })
+            .or_else(|| self.last_active_seat.and_then(|id| self.seats.get(&id)))
+            .or_else(|| self.seats.values().next())
+    }
+
     /// 归约一条来自合成器的状态事件。
     pub fn apply_event(&mut self, event: CompositorEvent) {
         match event {
             CompositorEvent::OutputAdded { output_id } => {
                 self.outputs.entry(output_id).or_default();
+            }
+            CompositorEvent::OutputName { output_id, name } => {
+                self.outputs.entry(output_id).or_default().name = name;
             }
             CompositorEvent::OutputRemoved { output_id } => {
                 self.outputs.remove(&output_id);
@@ -139,9 +178,13 @@ impl BarEngine {
             }
             CompositorEvent::SeatRemoved { seat_id } => {
                 self.seats.remove(&seat_id);
+                if self.last_active_seat == Some(seat_id) {
+                    self.last_active_seat = None;
+                }
             }
             CompositorEvent::SeatFocusedOutput { seat_id, output_id } => {
                 self.seats.entry(seat_id).or_default().focused_output = Some(output_id);
+                self.last_active_seat = Some(seat_id);
             }
             CompositorEvent::SeatUnfocusedOutput { seat_id, output_id } => {
                 let seat = self.seats.entry(seat_id).or_default();
@@ -150,11 +193,18 @@ impl BarEngine {
                 }
             }
             CompositorEvent::SeatFocusedView { seat_id, title } => {
-                self.seats.entry(seat_id).or_default().focused_view =
-                    (!title.is_empty()).then_some(title);
+                let seat = self.seats.entry(seat_id).or_default();
+                seat.focused_view = (!title.is_empty()).then_some(title);
+                if seat.focused_output.is_some() || self.last_active_seat.is_none() {
+                    self.last_active_seat = Some(seat_id);
+                }
             }
             CompositorEvent::SeatMode { seat_id, name } => {
-                self.seats.entry(seat_id).or_default().mode = (!name.is_empty()).then_some(name);
+                let seat = self.seats.entry(seat_id).or_default();
+                seat.mode = (!name.is_empty()).then_some(name);
+                if seat.focused_output.is_some() || self.last_active_seat.is_none() {
+                    self.last_active_seat = Some(seat_id);
+                }
             }
         }
     }
@@ -167,6 +217,9 @@ impl BarEngine {
         height: u32,
         measurer: &mut dyn TextMeasurer,
     ) -> Option<BarFrame> {
+        if !self.is_output_allowed(output_id) {
+            return None;
+        }
         let state = self.outputs.get(&output_id)?;
         let mut layout_cursor = FrameLayoutCursor {
             cursor_x: 0,
@@ -214,6 +267,12 @@ impl BarEngine {
         let tags_right = layout_cursor.cursor_x;
         let focused_seat = self.focused_seat_for(output_id);
         let focused = focused_seat.is_some();
+        let display_seat = focused_seat.or_else(|| {
+            self.config
+                .mirror_focus
+                .then(|| self.mirror_seat())
+                .flatten()
+        });
 
         let mut layout = allocate_left_section(
             self.config.sections.layout,
@@ -225,11 +284,23 @@ impl BarEngine {
 
         let mut mode = allocate_left_section(
             self.config.sections.mode,
-            focused_seat.and_then(|seat| seat.mode.as_deref()),
+            display_seat.and_then(|seat| seat.mode.as_deref()),
             &mut layout_cursor,
             &self.config,
             |text, bounds| ModeSection { text, bounds },
         );
+
+        let default_status_fg = if focused {
+            self.config
+                .theme
+                .bar_focused_fg
+                .unwrap_or(self.config.theme.bar_fg)
+        } else {
+            self.config
+                .theme
+                .bar_unfocused_fg
+                .unwrap_or(self.config.theme.bar_fg)
+        };
 
         let status = if self.config.sections.status {
             self.status_line
@@ -240,7 +311,7 @@ impl BarEngine {
                     let mut text_width = 0u32;
                     scan_status_segments(
                         text,
-                        self.config.theme.bar_fg,
+                        default_status_fg,
                         self.config.status_markup,
                         |slice| {
                             let seg_text = &text[slice.start..slice.end];
@@ -301,7 +372,7 @@ impl BarEngine {
         let max_title_text_width = available_title_width.saturating_sub(pad_x2);
 
         let title = if self.config.sections.title && max_title_text_width > 0 {
-            focused_seat
+            display_seat
                 .and_then(|seat| seat.focused_view.as_deref())
                 .and_then(|raw| {
                     fit_title_to_width(
@@ -506,6 +577,7 @@ mod tests {
     fn resolves_tag_state_precedence_urgent_over_focused_over_occupied() {
         let t1 = TagNumber::new(1).expect("tag 1");
         let state = OutputState {
+            name: None,
             focused_tags: TagMask::from_tag(t1),
             occupied_tags: TagMask::from_tag(t1),
             urgent_tags: TagMask::from_tag(t1),

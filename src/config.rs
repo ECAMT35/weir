@@ -111,6 +111,9 @@ struct RawBarConfig {
     section_padding_x: Option<u32>,
     tag_labels: Option<Vec<String>>,
     hide_empty_tags: Option<bool>,
+    outputs: Option<Vec<String>>,
+    exclude_outputs: Option<Vec<String>>,
+    mirror_focus: Option<bool>,
     fifo: Option<String>,
     status_eof: Option<RawStatusEofPolicy>,
     status_markup: Option<bool>,
@@ -181,7 +184,12 @@ struct RawStylePair {
 struct RawThemeConfig {
     bar_bg: Option<String>,
     bar_fg: Option<String>,
+    bar_focused_bg: Option<String>,
+    bar_focused_fg: Option<String>,
+    bar_unfocused_bg: Option<String>,
+    bar_unfocused_fg: Option<String>,
     tag_focused: Option<RawStylePair>,
+    tag_unfocused: Option<RawStylePair>,
     tag_occupied: Option<RawStylePair>,
     tag_urgent: Option<RawStylePair>,
     tag_empty: Option<RawStylePair>,
@@ -259,6 +267,25 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
         cfg.hide_empty_tags = hide_empty_tags;
     }
 
+    if let Some(outputs) = raw.outputs {
+        if outputs.is_empty() {
+            return Err(WeirError::ConfigValidation(
+                "outputs 不能为空列表（若允许全部 Output 请省略该字段）".to_string(),
+            ));
+        }
+        validate_output_names("outputs", &outputs)?;
+        cfg.outputs.include = outputs;
+    }
+
+    if let Some(exclude_outputs) = raw.exclude_outputs {
+        validate_output_names("exclude_outputs", &exclude_outputs)?;
+        cfg.outputs.exclude = exclude_outputs;
+    }
+
+    if let Some(mirror_focus) = raw.mirror_focus {
+        cfg.mirror_focus = mirror_focus;
+    }
+
     if let Some(fifo) = raw.fifo {
         let fifo_path = PathBuf::from(fifo);
         validate_fifo_path(&fifo_path)?;
@@ -289,6 +316,16 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
     Ok(cfg)
 }
 
+/// 校验 **Output** 名称列表非空白字符串（供 TOML 配置解析与 CLI `--output` 共用）。
+pub fn validate_output_names(field: &str, names: &[String]) -> Result<(), WeirError> {
+    if names.iter().any(|name| name.trim().is_empty()) {
+        return Err(WeirError::ConfigValidation(format!(
+            "{field} 中的 Output 名称不能为空字符串"
+        )));
+    }
+    Ok(())
+}
+
 /// 校验非空 FIFO 路径（供 TOML 配置解析与 CLI `--fifo` 覆写共用）。
 pub(crate) fn validate_fifo_path(path: &Path) -> Result<(), WeirError> {
     if path.to_string_lossy().trim().is_empty() {
@@ -315,8 +352,23 @@ fn merge_theme(mut base: ThemeConfig, raw: RawThemeConfig) -> Result<ThemeConfig
     if let Some(bar_fg) = raw.bar_fg.as_deref() {
         base.bar_fg = parse_hex_color(bar_fg)?;
     }
+    if let Some(bg) = raw.bar_focused_bg.as_deref() {
+        base.bar_focused_bg = Some(parse_hex_color(bg)?);
+    }
+    if let Some(fg) = raw.bar_focused_fg.as_deref() {
+        base.bar_focused_fg = Some(parse_hex_color(fg)?);
+    }
+    if let Some(bg) = raw.bar_unfocused_bg.as_deref() {
+        base.bar_unfocused_bg = Some(parse_hex_color(bg)?);
+    }
+    if let Some(fg) = raw.bar_unfocused_fg.as_deref() {
+        base.bar_unfocused_fg = Some(parse_hex_color(fg)?);
+    }
     if let Some(pair) = raw.tag_focused {
         base.tag_focused = merge_style_pair(base.tag_focused, pair)?;
+    }
+    if let Some(pair) = raw.tag_unfocused {
+        base.tag_unfocused = merge_style_pair(base.tag_unfocused, pair)?;
     }
     if let Some(pair) = raw.tag_occupied {
         base.tag_occupied = merge_style_pair(base.tag_occupied, pair)?;

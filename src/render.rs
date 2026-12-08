@@ -80,12 +80,14 @@ impl BarRenderer {
                 height: frame.height,
             })?;
 
-        pixmap.fill(to_skia_color(config.theme.bar_bg));
+        let bar_bg = effective_bar_bg(frame.focused, config);
+        let bar_fg = effective_bar_fg(frame.focused, config);
+        pixmap.fill(to_skia_color(bar_bg));
 
         let line_height = self.primary_line_height(config);
 
         for slot in &frame.tags {
-            let style = tag_style(slot.state, config);
+            let style = tag_style(slot.state, frame.focused, config);
             fill_rect(&mut pixmap, slot.bounds, style.bg, BlendMode::Source);
             self.draw_text(
                 &mut pixmap,
@@ -115,7 +117,7 @@ impl BarRenderer {
                 .map(|sec| (sec.text.as_str(), sec.bounds)),
         ];
         for (text, bounds) in text_sections.into_iter().flatten() {
-            self.draw_section_text(&mut pixmap, text, bounds, config, line_height);
+            self.draw_section_text(&mut pixmap, text, bounds, bar_fg, config, line_height);
         }
 
         if let Some(status) = &frame.status {
@@ -132,6 +134,7 @@ impl BarRenderer {
         pixmap: &mut Pixmap,
         text: &str,
         bounds: Rect,
+        fg: Color,
         config: &BarConfig,
         line_height: f32,
     ) {
@@ -141,7 +144,7 @@ impl BarRenderer {
             TextDrawRequest {
                 text,
                 bounds: inset_bounds,
-                fg: config.theme.bar_fg,
+                fg,
                 config,
                 line_height,
                 align: TextAlign::Left,
@@ -381,9 +384,31 @@ fn build_attrs(config: &BarConfig) -> Attrs<'_> {
     }
 }
 
-fn tag_style(state: TagVisualState, config: &BarConfig) -> StylePair {
+fn effective_bar_bg(focused: bool, config: &BarConfig) -> Color {
+    if focused {
+        config.theme.bar_focused_bg.unwrap_or(config.theme.bar_bg)
+    } else {
+        config.theme.bar_unfocused_bg.unwrap_or(config.theme.bar_bg)
+    }
+}
+
+fn effective_bar_fg(focused: bool, config: &BarConfig) -> Color {
+    if focused {
+        config.theme.bar_focused_fg.unwrap_or(config.theme.bar_fg)
+    } else {
+        config.theme.bar_unfocused_fg.unwrap_or(config.theme.bar_fg)
+    }
+}
+
+fn tag_style(state: TagVisualState, focused_bar: bool, config: &BarConfig) -> StylePair {
     match state {
-        TagVisualState::Focused => config.theme.tag_focused,
+        TagVisualState::Focused => {
+            if focused_bar {
+                config.theme.tag_focused
+            } else {
+                config.theme.tag_unfocused
+            }
+        }
         TagVisualState::Occupied => config.theme.tag_occupied,
         TagVisualState::Urgent => config.theme.tag_urgent,
         TagVisualState::Empty => config.theme.tag_empty,

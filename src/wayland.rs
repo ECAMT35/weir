@@ -4,10 +4,10 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
+use calloop::EventLoop;
 use calloop::signals::{Signal, Signals};
-use calloop::{EventLoop, LoopSignal};
 use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
-use smithay_client_toolkit::output::{OutputData, OutputHandler, OutputState};
+use smithay_client_toolkit::output::{OutputData, OutputHandler, OutputInfo, OutputState};
 use smithay_client_toolkit::reexports::calloop_wayland_source::WaylandSource;
 use smithay_client_toolkit::registry::{ProvidesRegistryState, RegistryState};
 use smithay_client_toolkit::registry_handlers;
@@ -50,6 +50,7 @@ fn resolve_effective_fifo<'a>(
 
 /// 启动 `Weir` Wayland 状态栏主循环。
 pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
+    config::validate_output_names("--output", &options.outputs)?;
     let config = config::load_config(options.config.as_deref())?;
     let initial_fifo = resolve_effective_fifo(options.fifo.as_deref(), config.fifo.as_deref())?
         .map(Path::to_path_buf);
@@ -77,7 +78,6 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
 
     let mut event_loop: EventLoop<WeirApp> = EventLoop::try_new()
         .map_err(|err| WeirError::Wayland(format!("创建 calloop 事件循环失败: {err}")))?;
-    let loop_signal = event_loop.get_signal();
 
     WaylandSource::new(conn.clone(), event_queue)
         .insert(event_loop.handle())
@@ -94,9 +94,12 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         })
         .map_err(|err| WeirError::Wayland(format!("挂载 SIGHUP 事件源失败: {err}")))?;
 
+    let mut engine = BarEngine::new(config);
+    engine.set_output_override(options.outputs);
+
     let mut app = WeirApp {
         conn,
-        loop_signal,
+        qh: qh.clone(),
         registry_state: RegistryState::new(&globals),
         output_state: OutputState::new(&globals, &qh),
         seat_state: SeatState::new(&globals, &qh),
@@ -106,12 +109,11 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         river_status_manager,
         config_path: options.config,
         cli_fifo: options.fifo,
-        engine: BarEngine::new(config),
+        engine,
         renderer: BarRenderer::new(),
         status_input: StatusInputController::new(event_loop.handle()),
-        active_bar: None,
+        bars: HashMap::new(),
         seat_statuses: HashMap::new(),
-        exit: false,
     };
 
     let initial_seats: Vec<_> = app.seat_state.seats().collect();
@@ -126,9 +128,6 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
     event_loop
         .run(None, &mut app, |app| {
             app.redraw_if_dirty();
-            if app.exit {
-                app.loop_signal.stop();
-            }
         })
         .map_err(|err| WeirError::Wayland(format!("calloop 事件循环异常退出: {err}")))?;
 
@@ -150,23 +149,22 @@ struct ActiveBar {
 }
 
 impl ActiveBar {
-    /// 仅当表面已完成 configure 且处于脏状态时向 `wl_shm` 渲染并提交一帧。
-    fn present(&mut self, engine: &BarEngine, renderer: &mut BarRenderer, conn: &Connection) {
+    /// 仅当表面已完成 configure 且处于脏状态时向 `wl_shm` 渲染并提交一帧，成功提交返回 `true`。
+    fn present(&mut self, engine: &BarEngine, renderer: &mut BarRenderer) -> bool {
         if !self.configured || !self.dirty || self.width == 0 || self.height == 0 {
-            return;
+            return false;
         }
 
         let Some(frame) = engine.build_frame(self.output_id, self.width, self.height, renderer)
         else {
-            return;
+            return false;
         };
 
         if self.commit_frame(&frame, engine.config(), renderer) {
             self.dirty = false;
-            if let Err(err) = conn.flush() {
-                warn!("刷新 Wayland 请求队列失败: {err}");
-            }
+            return true;
         }
+        false
     }
 
     fn commit_frame(
@@ -232,7 +230,7 @@ impl Drop for ActiveSeat {
 
 struct WeirApp {
     conn: Connection,
-    loop_signal: LoopSignal,
+    qh: QueueHandle<Self>,
     registry_state: RegistryState,
     output_state: OutputState,
     seat_state: SeatState,
@@ -245,9 +243,8 @@ struct WeirApp {
     engine: BarEngine,
     renderer: BarRenderer,
     status_input: StatusInputController<Self>,
-    active_bar: Option<ActiveBar>,
+    bars: HashMap<OutputId, ActiveBar>,
     seat_statuses: HashMap<SeatId, ActiveSeat>,
-    exit: bool,
 }
 
 impl StatusInputTarget for WeirApp {
@@ -256,28 +253,54 @@ impl StatusInputTarget for WeirApp {
     }
 
     fn on_status_line(&mut self, line: &str) {
-        if self.engine.update_status_line(line)
-            && let Some(bar) = self.active_bar.as_mut()
-        {
-            bar.dirty = true;
+        if self.engine.update_status_line(line) {
+            self.mark_all_bars_dirty();
         }
     }
 
     fn on_status_eof(&mut self) {
-        if self.engine.handle_status_eof()
-            && let Some(bar) = self.active_bar.as_mut()
-        {
-            bar.dirty = true;
+        if self.engine.handle_status_eof() {
+            self.mark_all_bars_dirty();
         }
     }
 }
 
 impl WeirApp {
-    /// 挂载一个 **Bar** 到指定 `wl_output`（仅当当前尚未挂载时调用）。
-    fn mount_bar_on_output(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) {
+    fn mark_all_bars_dirty(&mut self) {
+        for bar in self.bars.values_mut() {
+            bar.dirty = true;
+        }
+    }
+
+    /// 同步单个 `wl_output` 在引擎中的元数据，并按当前过滤规则挂载或卸载 **Bar**。
+    fn sync_output_bar(&mut self, qh: &QueueHandle<Self>, output: &wl_output::WlOutput) {
         let Some(info) = self.output_state.info(output) else {
             return;
         };
+        let output_id = OutputId(info.id);
+        self.engine
+            .apply_event(CompositorEvent::OutputAdded { output_id });
+        self.engine.apply_event(CompositorEvent::OutputName {
+            output_id,
+            name: info.name.clone(),
+        });
+
+        if self.engine.is_output_allowed(output_id) {
+            if !self.bars.contains_key(&output_id) {
+                self.mount_bar_on_output(qh, output, &info);
+            }
+        } else {
+            self.unmount_bar(output_id);
+        }
+    }
+
+    /// 挂载一个 **Bar** 到指定 `wl_output`。
+    fn mount_bar_on_output(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        output: &wl_output::WlOutput,
+        info: &OutputInfo,
+    ) {
         let output_id = OutputId(info.id);
         let bar_height = self.renderer.bar_height(self.engine.config()).max(1);
         let initial_width = info
@@ -299,9 +322,6 @@ impl WeirApp {
             }
         };
 
-        self.engine
-            .apply_event(CompositorEvent::OutputAdded { output_id });
-
         let river_status = self.river_status_manager.get_river_output_status(
             output,
             qh,
@@ -321,21 +341,26 @@ impl WeirApp {
 
         info!(
             output_id = output_id.0,
-            bar_height, "已在首个可用 Output 上挂载 Bar"
+            output_name = info.name.as_deref().unwrap_or("<unnamed>"),
+            bar_height,
+            "已在 Output 上挂载 Bar"
         );
 
-        self.active_bar = Some(ActiveBar {
+        self.bars.insert(
             output_id,
-            wl_output: output.clone(),
-            river_status,
-            layer,
-            pool,
-            active_buffer: None,
-            width: initial_width,
-            height: bar_height,
-            configured: false,
-            dirty: false,
-        });
+            ActiveBar {
+                output_id,
+                wl_output: output.clone(),
+                river_status,
+                layer,
+                pool,
+                active_buffer: None,
+                width: initial_width,
+                height: bar_height,
+                configured: false,
+                dirty: false,
+            },
+        );
     }
 
     fn reload_config(&mut self) {
@@ -353,30 +378,45 @@ impl WeirApp {
             }
         }
 
+        let qh = self.qh.clone();
+        let known_outputs: Vec<_> = self.output_state.outputs().collect();
+        for output in &known_outputs {
+            self.sync_output_bar(&qh, output);
+        }
+
         let new_height = self.renderer.bar_height(self.engine.config()).max(1);
-        if let Some(bar) = self.active_bar.as_mut() {
+        for bar in self.bars.values_mut() {
             apply_layer_geometry(&bar.layer, self.engine.config(), new_height);
             bar.height = new_height;
             bar.dirty = true;
-            if let Err(err) = self.conn.flush() {
-                warn!("SIGHUP 重载后刷新 Wayland 请求队列失败: {err}");
-            }
         }
-        info!(new_height, "已通过 SIGHUP 热重载配置并刷新 Bar");
+        if !self.bars.is_empty()
+            && let Err(err) = self.conn.flush()
+        {
+            warn!("SIGHUP 重载后刷新 Wayland 请求队列失败: {err}");
+        }
+        info!(
+            new_height,
+            bar_count = self.bars.len(),
+            "已通过 SIGHUP 热重载配置并刷新 Bar"
+        );
     }
 
     fn redraw_if_dirty(&mut self) {
-        if let Some(bar) = self.active_bar.as_mut() {
-            bar.present(&self.engine, &mut self.renderer, &self.conn);
+        let mut any_committed = false;
+        for bar in self.bars.values_mut() {
+            if bar.present(&self.engine, &mut self.renderer) {
+                any_committed = true;
+            }
+        }
+        if any_committed && let Err(err) = self.conn.flush() {
+            warn!("刷新 Wayland 请求队列失败: {err}");
         }
     }
 
-    fn unmount_active_bar(&mut self) {
-        if let Some(bar) = self.active_bar.take() {
-            self.engine.apply_event(CompositorEvent::OutputRemoved {
-                output_id: bar.output_id,
-            });
-            debug!(output_id = bar.output_id.0, "已卸载 Bar");
+    fn unmount_bar(&mut self, output_id: OutputId) {
+        if let Some(_bar) = self.bars.remove(&output_id) {
+            debug!(output_id = output_id.0, "已卸载 Bar 并释放表面资源");
         }
     }
 
@@ -397,14 +437,22 @@ impl WeirApp {
 
     /// 归约 **Seat** 状态事件并按焦点变化标记受影响 **Bar** 重绘。
     fn apply_seat_event(&mut self, event: CompositorEvent) {
-        let bar_output = self.active_bar.as_ref().map(|bar| bar.output_id);
-        let was_focused = bar_output.is_some_and(|id| self.engine.is_output_focused(id));
+        if self.engine.config().mirror_focus {
+            self.engine.apply_event(event);
+            self.mark_all_bars_dirty();
+            return;
+        }
+        let prev_focused: Vec<OutputId> = self
+            .bars
+            .keys()
+            .copied()
+            .filter(|&id| self.engine.is_output_focused(id))
+            .collect();
         self.engine.apply_event(event);
-        let is_focused = bar_output.is_some_and(|id| self.engine.is_output_focused(id));
-        if (was_focused || is_focused)
-            && let Some(bar) = self.active_bar.as_mut()
-        {
-            bar.dirty = true;
+        for (&id, bar) in &mut self.bars {
+            if prev_focused.contains(&id) || self.engine.is_output_focused(id) {
+                bar.dirty = true;
+            }
         }
     }
 }
@@ -502,9 +550,7 @@ impl Dispatch2<ZriverOutputStatusV1, WeirApp> for RiverOutputStatusData {
         };
 
         state.engine.apply_event(domain_event);
-        if let Some(bar) = state.active_bar.as_mut()
-            && bar.output_id == output_id
-        {
+        if let Some(bar) = state.bars.get_mut(&output_id) {
             bar.dirty = true;
         }
     }
@@ -554,10 +600,10 @@ fn resolve_output_id(state: &WeirApp, output: &wl_output::WlOutput) -> Option<Ou
         .map(|data| data.with_output_info(|info| OutputId(info.id)))
         .or_else(|| {
             state
-                .active_bar
-                .as_ref()
-                .filter(|bar| &bar.wl_output == output)
-                .map(|bar| bar.output_id)
+                .bars
+                .iter()
+                .find(|(_, bar)| &bar.wl_output == output)
+                .map(|(&id, _)| id)
         })
 }
 
@@ -619,17 +665,16 @@ impl OutputHandler for WeirApp {
         qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if self.active_bar.is_none() {
-            self.mount_bar_on_output(qh, &output);
-        }
+        self.sync_output_bar(qh, &output);
     }
 
     fn update_output(
         &mut self,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-        _output: wl_output::WlOutput,
+        qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
     ) {
+        self.sync_output_bar(qh, &output);
     }
 
     fn output_destroyed(
@@ -638,26 +683,30 @@ impl OutputHandler for WeirApp {
         _qh: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        if self
-            .active_bar
-            .as_ref()
-            .is_some_and(|bar| bar.wl_output == output)
-        {
-            self.unmount_active_bar();
-            self.exit = true;
+        let Some(output_id) = resolve_output_id(self, &output) else {
+            return;
+        };
+        let was_focused = self.engine.is_output_focused(output_id);
+        self.unmount_bar(output_id);
+        self.engine
+            .apply_event(CompositorEvent::OutputRemoved { output_id });
+        if was_focused && self.engine.config().mirror_focus {
+            self.mark_all_bars_dirty();
         }
+        let _ = self.conn.flush();
     }
 }
 
 impl LayerShellHandler for WeirApp {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
-        if self
-            .active_bar
-            .as_ref()
-            .is_some_and(|bar| bar.layer.wl_surface() == layer.wl_surface())
-        {
-            self.unmount_active_bar();
-            self.exit = true;
+        let target_id = self
+            .bars
+            .iter()
+            .find(|(_, bar)| bar.layer.wl_surface() == layer.wl_surface())
+            .map(|(&id, _)| id);
+        if let Some(output_id) = target_id {
+            self.unmount_bar(output_id);
+            let _ = self.conn.flush();
         }
     }
 
@@ -669,12 +718,13 @@ impl LayerShellHandler for WeirApp {
         configure: LayerSurfaceConfigure,
         _serial: u32,
     ) {
-        let Some(bar) = self.active_bar.as_mut() else {
+        let Some(bar) = self
+            .bars
+            .values_mut()
+            .find(|bar| bar.layer.wl_surface() == layer.wl_surface())
+        else {
             return;
         };
-        if bar.layer.wl_surface() != layer.wl_surface() {
-            return;
-        }
 
         if let Some(w) = NonZeroU32::new(configure.new_size.0) {
             bar.width = w.get();
@@ -685,6 +735,7 @@ impl LayerShellHandler for WeirApp {
         bar.configured = true;
         bar.dirty = true;
         debug!(
+            output_id = bar.output_id.0,
             width = bar.width,
             height = bar.height,
             "LayerSurface 配置完成"
