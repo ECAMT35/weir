@@ -65,15 +65,7 @@ impl BarRenderer {
         config: &BarConfig,
         scale: ScaleFactor,
     ) -> Result<Vec<u8>, WeirError> {
-        if frame.width == 0 || frame.height == 0 {
-            return Err(WeirError::InvalidSurfaceSize {
-                width: frame.width,
-                height: frame.height,
-            });
-        }
-        let phys_width = scale.scale_size(frame.width);
-        let phys_height = scale.scale_size(frame.height);
-        let byte_len = expected_argb8888_len(phys_width, phys_height)?;
+        let (_, _, byte_len) = scaled_surface_layout(frame, scale)?;
         let mut out = vec![0u8; byte_len];
         self.render_into_argb8888_scaled(frame, config, scale, &mut out)?;
         Ok(out)
@@ -97,15 +89,7 @@ impl BarRenderer {
         scale: ScaleFactor,
         target: &mut [u8],
     ) -> Result<(), WeirError> {
-        if frame.width == 0 || frame.height == 0 {
-            return Err(WeirError::InvalidSurfaceSize {
-                width: frame.width,
-                height: frame.height,
-            });
-        }
-        let phys_width = scale.scale_size(frame.width);
-        let phys_height = scale.scale_size(frame.height);
-        let expected = expected_argb8888_len(phys_width, phys_height)?;
+        let (phys_width, phys_height, expected) = scaled_surface_layout(frame, scale)?;
         if target.len() < expected {
             return Err(WeirError::BufferTooSmall {
                 expected,
@@ -497,6 +481,22 @@ fn fill_rect(pixmap: &mut Pixmap, rect: Rect, color: Color, blend_mode: BlendMod
     };
     paint.set_color(to_skia_color(color));
     pixmap.fill_rect(skia_rect, &paint, Transform::identity(), None);
+}
+
+fn scaled_surface_layout(
+    frame: &BarFrame,
+    scale: ScaleFactor,
+) -> Result<(u32, u32, usize), WeirError> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err(WeirError::InvalidSurfaceSize {
+            width: frame.width,
+            height: frame.height,
+        });
+    }
+    let phys_width = scale.scale_size(frame.width);
+    let phys_height = scale.scale_size(frame.height);
+    let byte_len = expected_argb8888_len(phys_width, phys_height)?;
+    Ok((phys_width, phys_height, byte_len))
 }
 
 fn expected_argb8888_len(width: u32, height: u32) -> Result<usize, WeirError> {

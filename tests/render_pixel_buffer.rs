@@ -751,8 +751,8 @@ fn renders_heterogeneous_multi_output_scales_independently_without_cross_talk() 
     });
     engine.update_status_line("10:00");
 
-    let main_scale = ScaleFactor::from_120ths(180); // 主屏 1.5x
-    let sub_scale = ScaleFactor::ONE; // 副屏 1.0x
+    let main_scale = ScaleFactor::from_120ths(180); // 主 Output 1.5x
+    let sub_scale = ScaleFactor::ONE; // 副 Output 1.0x
 
     let main_frame = engine
         .build_frame(out_main, 640, logical_height, &mut renderer)

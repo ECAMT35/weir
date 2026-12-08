@@ -200,7 +200,7 @@ enum SurfaceCommitScale {
 struct SurfaceScaleState {
     fractional_enabled: bool,
     integer_scale: i32,
-    fractional_120: Option<u32>,
+    fractional_scale: Option<ScaleFactor>,
 }
 
 impl SurfaceScaleState {
@@ -208,15 +208,15 @@ impl SurfaceScaleState {
         Self {
             fractional_enabled,
             integer_scale: initial_integer_scale.max(1),
-            fractional_120: None,
+            fractional_scale: None,
         }
     }
 
     fn effective_scale(self) -> ScaleFactor {
         if self.fractional_enabled
-            && let Some(numerator) = self.fractional_120
+            && let Some(scale) = self.fractional_scale
         {
-            return ScaleFactor::from_120ths(numerator);
+            return scale;
         }
         ScaleFactor::from_integer(self.integer_scale)
     }
@@ -232,7 +232,7 @@ impl SurfaceScaleState {
             return false;
         }
         let prev = self.effective_scale();
-        self.fractional_120 = Some(scale_120.max(1));
+        self.fractional_scale = Some(ScaleFactor::from_120ths(scale_120));
         self.effective_scale() != prev
     }
 
@@ -1486,7 +1486,7 @@ mod tests {
         assert!(main_bar.set_fractional_120(150));
         assert_eq!(main_bar.physical_dimensions(640, 26), (800, 33));
 
-        // 2. 异构副屏无分数缩放（或合成器不支持时无缝降级至整数 buffer_scale）
+        // 2. 异构副 Output 无分数缩放（或合成器不支持时无缝降级至整数 buffer_scale）
         let mut sub_bar = SurfaceScaleState::new(1, false);
         assert_eq!(sub_bar.effective_scale(), ScaleFactor::ONE);
         assert_eq!(sub_bar.physical_dimensions(800, 26), (800, 26));
@@ -1502,7 +1502,7 @@ mod tests {
             Some(SurfaceCommitScale::IntegerBufferScale(2))
         );
 
-        // 主屏保持 1.25x，不受副屏变更影响
+        // 主 Output 保持 1.25x，不受副 Output 变更影响
         assert_eq!(main_bar.physical_dimensions(640, 26), (800, 33));
     }
 }
