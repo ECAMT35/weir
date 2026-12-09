@@ -1,0 +1,134 @@
+# Weir 运行时配置样例（放置到 ~/.config/weir/config.toml）
+# 校验配置：weir --check-config --config ./examples/config.toml
+# 热重载：killall -HUP weir
+
+# 停靠边缘："top" 或 "bottom"
+position = "top"
+# 可选：显式指定 Bar 逻辑高度（单位 px）；省略时按字体行高 + 2 * vertical_padding 自动推导
+# height = 28
+
+# 可选：指定主字体族（支持 Nerd Fonts 图标）；省略时使用系统默认 monospace 字体
+# font_family = "JetBrainsMono Nerd Font"
+font_size = 14.0
+vertical_padding = 1
+tag_padding_x = 9
+section_padding_x = 10
+
+# 默认展示的 Tag 标签（1–32 个）；超出数量的高位 Tag 被占用/聚焦/紧急时自动追加
+tag_labels = ["1", "2", "3", "4", "5", "6", "7", "8", "9"]
+hide_empty_tags = false
+
+# 可选：按 wl_output 名称过滤（exclude_outputs 优先级高于 outputs；CLI --output 优先于此处）
+# outputs = ["DP-1", "eDP-1"]
+# exclude_outputs = ["HDMI-A-1"]
+
+# 多 Output 时是否在所有 Bar 上镜像显示当前焦点 Mode 与窗口标题
+mirror_focus = false
+
+# 可选：指定命名管道（FIFO）路径接收 StatusLine；省略时从 stdin 读取（CLI --fifo 优先于此处）
+# fifo = "/run/user/1000/weir.fifo"
+
+# stdin 到达 EOF 或 FIFO 写端关闭时的处理："clear"（清空）或 "retain"（保留最后一行）
+status_eof = "clear"
+# 是否启用 ^fg(#rrggbb[aa]) / ^bg(#rrggbb[aa]) / ^d / ^^ 内联样式标记
+status_markup = true
+
+[margin]
+top = 0
+right = 0
+bottom = 0
+left = 0
+
+[sections]
+tags = true
+layout = true
+mode = true
+title = true
+status = true
+
+# Layout 原始名称 -> 图标/符号替换（兼容 rivercarro；映射为空 "" 时隐藏）
+[layout_aliases]
+"left" = "[]="
+"right" = "=[]"
+"top" = "[^]"
+"bottom" = "[_]"
+"monocle" = "[M]"
+
+# Mode 原始名称 -> 图标/符号替换（映射为空 "" 时隐藏；未列出的模式如 passthrough 原样全称显示）
+[mode_aliases]
+"normal" = ""
+
+[theme]
+# 中间空白区默认使用半透明深灰；若需要全透明底板请改为 "#00000000"
+bar_bg = "#222222a6"
+bar_fg = "#ffffff"
+# 可选：按当前 Output 是否持有 Seat 焦点单独覆写全局栏背景与前景色
+# bar_focused_bg = "#222222a6"
+# bar_focused_fg = "#ffffff"
+# bar_unfocused_bg = "#16161ea6"
+# bar_unfocused_fg = "#787c99"
+
+[theme.tag_focused]
+fg = "#ffffff"
+bg = "#39c5bb"
+
+[theme.tag_unfocused]
+fg = "#ffffff"
+bg = "#3d6a70"
+
+[theme.tag_occupied]
+fg = "#dff6f4"
+bg = "#3D5F68"
+
+[theme.tag_urgent]
+fg = "#1a1b26"
+bg = "#f7768e"
+
+[theme.tag_empty]
+fg = "#78808a"
+bg = "#222222"
+
+# 以下四个文字分区均可选独立配 fg / bg；省略某项时回退全局 bar_fg / bar_bg
+[theme.layout]
+# fg = "#ffffff"
+bg = "#222222"
+
+[theme.mode]
+fg = "#ffffff"
+bg = "#39c5bb"
+
+[theme.title]
+# fg = "#ffffff"
+bg = "#222222"
+
+[theme.status]
+# fg = "#ffffff"
+bg = "#222222"
+
+# 可选：全 Bar 五个分区的指针鼠标/滚轮动作覆盖
+# 支持按键：left / middle / right / scroll_up / scroll_down
+# 支持动作：
+#   "none"                     -> 禁用该按键的默认行为
+#   { river = "..." }          -> 通过 zriver_control_v1 直连执行（支持字符串或字符串数组）
+#   { exec = "..." }           -> 异步派生外部命令（字符串走 sh -c，数组直接执行）
+# 可用占位符：{tag} {tag_mask} {tag_label} {output} {output_id} {seat_id} {layout} {mode} {title} {status} {button}
+#
+# [pointer.tags]
+# left = { river = ["set-focused-tags", "{tag_mask}"] }
+# middle = { river = ["set-view-tags", "{tag_mask}"] }
+# right = { river = ["toggle-focused-tags", "{tag_mask}"] }
+# scroll_up = "none"
+# scroll_down = "none"
+#
+# [pointer.layout]
+# left = { river = ["send-layout-cmd", "rivercarro", "main-count +1"] }
+# right = { river = ["send-layout-cmd", "rivercarro", "main-count -1"] }
+#
+# [pointer.mode]
+# left = { river = ["enter-mode", "normal"] }
+#
+# [pointer.title]
+# left = { river = ["zoom"] }
+#
+# [pointer.status]
+# middle = { exec = ["foot"] }
