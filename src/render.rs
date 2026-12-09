@@ -1,9 +1,16 @@
 //! 纯 Rust 像素光栅化器（`cosmic-text` + `tiny-skia` -> ARGB8888）。
 
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, SwashImage, Wrap,
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, SwashImage,
+    Weight, Wrap, fontdb,
 };
 use tiny_skia::{BlendMode, Color as SkiaColor, Paint, Pixmap, Rect as SkiaRect, Transform};
+use tracing::debug;
 
 use crate::engine::TextMeasurer;
 use crate::error::WeirError;
@@ -12,14 +19,26 @@ use crate::model::{
 };
 
 /// 基于 `cosmic-text` 与 `tiny-skia` 的纯 CPU 状态栏渲染器。
+///
+/// 默认通过 `fc-match` 按需懒加载主字体与缺失字符回退字体，避免启动时全盘扫描系统字体库；
+/// 若运行环境未安装 `fc-match`，自动回退至 `fontdb` 全量系统字体发现。
 pub struct BarRenderer {
+    locale: String,
     font_system: FontSystem,
     swash_cache: SwashCache,
+    loaded_font_files: HashSet<PathBuf>,
+    loaded_faces: Vec<(fontdb::ID, Weight)>,
+    resolved_families: HashMap<String, Option<String>>,
+    covered_chars: HashSet<char>,
+    system_fonts_loaded: bool,
 }
 
 impl std::fmt::Debug for BarRenderer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BarRenderer").finish_non_exhaustive()
+        f.debug_struct("BarRenderer")
+            .field("loaded_font_files", &self.loaded_font_files.len())
+            .field("system_fonts_loaded", &self.system_fonts_loaded)
+            .finish_non_exhaustive()
     }
 }
 
@@ -30,13 +49,27 @@ impl Default for BarRenderer {
 }
 
 impl BarRenderer {
-    /// 初始化系统字体发现与字形光栅化缓存。
+    /// 初始化按需字体解析器与字形光栅化缓存。
     #[must_use]
     pub fn new() -> Self {
+        let locale = detect_locale();
+        let db = fontdb::Database::new();
         Self {
-            font_system: FontSystem::new(),
+            font_system: FontSystem::new_with_locale_and_db(locale.clone(), db),
+            locale,
             swash_cache: SwashCache::new(),
+            loaded_font_files: HashSet::new(),
+            loaded_faces: Vec::new(),
+            resolved_families: HashMap::new(),
+            covered_chars: HashSet::new(),
+            system_fonts_loaded: false,
         }
+    }
+
+    /// 返回当前已按需装载进渲染器的字体文件数量（若已回退全量系统字体扫描则为文件集合大小）。
+    #[must_use]
+    pub fn loaded_font_file_count(&self) -> usize {
+        self.loaded_font_files.len()
     }
 
     /// 根据配置显式高度或主字体行高与上下边距计算 **Bar** 逻辑高度（单位 px）。
@@ -241,7 +274,7 @@ impl BarRenderer {
         }
     }
 
-    /// 共享单行文本整形辅助函数。
+    /// 共享单行文本整形辅助函数（先按需加载主字体与缺失字符回退字体）。
     fn shape_single_line(
         &mut self,
         text: &str,
@@ -249,9 +282,10 @@ impl BarRenderer {
         line_height: f32,
         max_size: Option<(f32, f32)>,
     ) -> Buffer {
+        self.ensure_fonts_for_text(text, config);
         let metrics = Metrics::new(config.font_size, line_height);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
-        let attrs = build_attrs(config);
+        let attrs = build_attrs(config, &self.resolved_families);
 
         {
             let mut borrowed = buffer.borrow_with(&mut self.font_system);
@@ -266,6 +300,136 @@ impl BarRenderer {
         }
 
         buffer
+    }
+
+    /// 确保当前配置的主字体与文本涉及的字符回退字体均已装载。
+    fn ensure_fonts_for_text(&mut self, text: &str, config: &BarConfig) {
+        self.ensure_primary_font(config);
+        if self.system_fonts_loaded {
+            return;
+        }
+
+        let mut db_changed = false;
+        for ch in text.chars() {
+            if ch.is_control() || self.covered_chars.contains(&ch) {
+                continue;
+            }
+            if self.loaded_face_has_char(ch) {
+                self.covered_chars.insert(ch);
+                continue;
+            }
+
+            let pattern = format!(":charset={:x}", ch as u32);
+            match query_fc_match(&pattern) {
+                FcMatchOutcome::Matched { path, .. } => {
+                    if self.load_font_file_once(&path) {
+                        db_changed = true;
+                    }
+                    self.covered_chars.insert(ch);
+                }
+                FcMatchOutcome::NoResult => {
+                    self.covered_chars.insert(ch);
+                }
+                FcMatchOutcome::Unavailable => {
+                    self.fallback_to_system_fonts();
+                    return;
+                }
+            }
+        }
+
+        if db_changed {
+            self.refresh_font_system();
+        }
+    }
+
+    /// 按配置主字体名（默认 `"monospace"`）解析并按需装载单个主字体文件。
+    fn ensure_primary_font(&mut self, config: &BarConfig) {
+        if self.system_fonts_loaded {
+            return;
+        }
+        let requested = config
+            .font_family
+            .as_deref()
+            .filter(|family| !family.trim().is_empty())
+            .unwrap_or("monospace");
+        if self.resolved_families.contains_key(requested) {
+            return;
+        }
+
+        match query_fc_match(requested) {
+            FcMatchOutcome::Matched { family, path } => {
+                let mut db_changed = self.load_font_file_once(&path);
+                if requested == "monospace" && !family.is_empty() {
+                    self.font_system.db_mut().set_monospace_family(&family);
+                    db_changed = true;
+                }
+                let resolved = (!family.is_empty()).then_some(family);
+                self.resolved_families
+                    .insert(requested.to_string(), resolved);
+                if db_changed {
+                    self.refresh_font_system();
+                }
+            }
+            FcMatchOutcome::NoResult => {
+                self.resolved_families.insert(requested.to_string(), None);
+            }
+            FcMatchOutcome::Unavailable => {
+                self.fallback_to_system_fonts();
+            }
+        }
+    }
+
+    fn loaded_face_has_char(&mut self, ch: char) -> bool {
+        for &(face_id, weight) in &self.loaded_faces {
+            if let Some(font) = self.font_system.get_font(face_id, weight)
+                && font.as_swash().charmap().map(ch) != 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn load_font_file_once(&mut self, path: &Path) -> bool {
+        if self.loaded_font_files.contains(path) {
+            return false;
+        }
+        let before = self.font_system.db().len();
+        if let Err(err) = self.font_system.db_mut().load_font_file(path) {
+            debug!(path = %path.display(), error = %err, "按需加载字体文件失败");
+            return false;
+        }
+        self.loaded_font_files.insert(path.to_path_buf());
+        if self.font_system.db().len() > before {
+            self.sync_loaded_faces();
+            return true;
+        }
+        false
+    }
+
+    fn sync_loaded_faces(&mut self) {
+        self.loaded_faces = self
+            .font_system
+            .db()
+            .faces()
+            .map(|face| (face.id, Weight(face.weight.0)))
+            .collect();
+    }
+
+    fn refresh_font_system(&mut self) {
+        let db = std::mem::replace(self.font_system.db_mut(), fontdb::Database::new());
+        self.font_system = FontSystem::new_with_locale_and_db(self.locale.clone(), db);
+    }
+
+    fn fallback_to_system_fonts(&mut self) {
+        if self.system_fonts_loaded {
+            return;
+        }
+        debug!("fc-match 不可用，回退至全系统字体扫描");
+        self.font_system.db_mut().load_system_fonts();
+        self.sync_loaded_faces();
+        self.system_fonts_loaded = true;
+        self.refresh_font_system();
     }
 
     /// 基于主字体（或默认系统字体）度量计算逻辑行高。
@@ -442,11 +606,68 @@ struct ClipBounds {
     max_y: i32,
 }
 
-fn build_attrs(config: &BarConfig) -> Attrs<'_> {
+fn build_attrs<'a>(
+    config: &'a BarConfig,
+    resolved_families: &'a HashMap<String, Option<String>>,
+) -> Attrs<'a> {
     let base = Attrs::new();
     match config.font_family.as_deref() {
-        Some(family) if !family.is_empty() => base.family(Family::Name(family)),
+        Some(family) if !family.is_empty() => {
+            let effective = resolved_families
+                .get(family)
+                .and_then(|opt| opt.as_deref())
+                .unwrap_or(family);
+            base.family(Family::Name(effective))
+        }
         _ => base.family(Family::Monospace),
+    }
+}
+
+fn detect_locale() -> String {
+    for key in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.split('.').next().unwrap_or("").trim();
+            if !trimmed.is_empty() && trimmed != "C" && trimmed != "POSIX" {
+                return trimmed.replace('_', "-");
+            }
+        }
+    }
+    "en-US".to_string()
+}
+
+enum FcMatchOutcome {
+    Matched { family: String, path: PathBuf },
+    NoResult,
+    Unavailable,
+}
+
+fn query_fc_match(pattern: &str) -> FcMatchOutcome {
+    let output = match Command::new("fc-match")
+        .args(["-f", "%{family}\t%{file}\n", pattern])
+        .output()
+    {
+        Ok(out) => out,
+        Err(err) if err.kind() == ErrorKind::NotFound => return FcMatchOutcome::Unavailable,
+        Err(_) => return FcMatchOutcome::NoResult,
+    };
+    if !output.status.success() {
+        return FcMatchOutcome::NoResult;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let Some(line) = stdout.lines().next() else {
+        return FcMatchOutcome::NoResult;
+    };
+    let Some((families, path_str)) = line.split_once('\t') else {
+        return FcMatchOutcome::NoResult;
+    };
+    let family = families.split(',').next().unwrap_or("").trim().to_string();
+    let path = path_str.trim();
+    if path.is_empty() {
+        return FcMatchOutcome::NoResult;
+    }
+    FcMatchOutcome::Matched {
+        family,
+        path: PathBuf::from(path),
     }
 }
 

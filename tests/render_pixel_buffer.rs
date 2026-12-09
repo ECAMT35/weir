@@ -898,3 +898,64 @@ fn renders_transparent_bar_gap_while_preserving_per_section_backgrounds() {
     let gap_idx = ((height / 2 * width + gap_x) * 4) as usize;
     assert_eq!(&pixels[gap_idx..gap_idx + 4], &transparent);
 }
+
+#[test]
+fn loads_primary_font_lazily_on_ascii_and_defers_cjk_fallback_until_needed() {
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    assert_eq!(renderer.loaded_font_file_count(), 0);
+
+    let height = renderer.bar_height(&config);
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    let seat = SeatId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("[]=".to_string()),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: output,
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "foot".to_string(),
+    });
+    engine.update_status_line("CPU 10%");
+
+    let ascii_frame = engine
+        .build_frame(output, 640, height, &mut renderer)
+        .expect("ascii frame");
+    let _ = renderer
+        .render_argb8888(&ascii_frame, &config)
+        .expect("ascii render");
+
+    let ascii_loaded_files = renderer.loaded_font_file_count();
+    assert!(
+        ascii_loaded_files <= 1,
+        "expected at most 1 primary font file for ASCII-only frame, got {ascii_loaded_files}"
+    );
+
+    // 切到包含中文字符的焦点标题，按需补加载回退字体并真实渲染字形
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "中文标题测试".to_string(),
+    });
+    let cjk_frame = engine
+        .build_frame(output, 640, height, &mut renderer)
+        .expect("cjk frame");
+    let pixels = renderer
+        .render_argb8888(&cjk_frame, &config)
+        .expect("cjk render");
+    let title = cjk_frame.title.as_ref().expect("cjk title section");
+    assert!(rect_has_non_uniform_or_different_pixels(
+        &pixels,
+        640,
+        title.bounds.x as u32,
+        title.bounds.y as u32,
+        title.bounds.width,
+        title.bounds.height,
+        argb_le_bytes(config.theme.bar_bg),
+    ));
+}
