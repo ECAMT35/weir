@@ -3,9 +3,9 @@
 use weir::config::parse_config_str;
 use weir::engine::{BarEngine, TextMeasurer};
 use weir::model::{
-    BarConfig, BarHitTarget, Color, CompositorEvent, ExecCommand, OutputId, PointerAction,
-    PointerButton, RiverCommand, SeatId, StatusEofPolicy, StatusSegment, TagMask, TagNumber,
-    TagVisualState,
+    ActionSpec, BarConfig, BarHitTarget, Color, CompositorEvent, ExecCommand, OutputId,
+    PointerAction, PointerBinding, PointerButton, RiverCommand, SeatId, StatusEofPolicy,
+    StatusSegment, TagMask, TagNumber, TagVisualState,
 };
 
 struct FixedWidthMeasurer {
@@ -1450,5 +1450,90 @@ scroll_down = { river = ["spawn", "foot"] }
         Some(PointerAction::River(vec![RiverCommand {
             args: vec!["spawn".into(), "foot".into()],
         }]))
+    );
+}
+
+#[test]
+fn maps_layout_and_mode_aliases_hides_empty_and_keeps_raw_placeholders() {
+    let mut measurer = FixedWidthMeasurer { char_width: 10 };
+    let output = OutputId(1);
+    let seat = SeatId(1);
+
+    let mut cfg = BarConfig {
+        tag_labels: vec!["1".into()],
+        tag_padding_x: 5,
+        section_padding_x: 5,
+        ..BarConfig::default()
+    };
+    cfg.layout_aliases
+        .insert("left".to_string(), "[]=".to_string());
+    cfg.layout_aliases
+        .insert("right".to_string(), "=[]".to_string());
+    cfg.mode_aliases.insert("normal".to_string(), String::new());
+    cfg.mode_aliases
+        .insert("passthrough".to_string(), "[P]".to_string());
+    cfg.pointer.layout.left = PointerBinding::Custom(ActionSpec::Exec(ExecCommand::Argv(vec![
+        "echo".into(),
+        "{layout}:{mode}".into(),
+    ])));
+
+    let mut engine = BarEngine::new(cfg);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("right".to_string()),
+    });
+    engine.apply_event(CompositorEvent::SeatAdded { seat_id: seat });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: output,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "normal".to_string(),
+    });
+
+    // "right" -> "=[]", "normal" -> "" (隐藏)
+    let normal_frame = engine
+        .build_frame(output, 400, 24, &mut measurer)
+        .expect("normal frame");
+    let layout_sec = normal_frame.layout.as_ref().expect("mapped layout");
+    assert_eq!(layout_sec.text, "=[]");
+    assert!(normal_frame.mode.is_none());
+
+    // 占位符仍透传原始 layout/mode 名称，不因显示别名失真
+    assert_eq!(
+        engine.handle_pointer(
+            &normal_frame,
+            seat,
+            layout_sec.bounds.x + 1,
+            5,
+            PointerButton::Left,
+        ),
+        Some(PointerAction::Exec(ExecCommand::Argv(vec![
+            "echo".into(),
+            "right:normal".into(),
+        ])))
+    );
+
+    // 切换到 "passthrough" -> "[P]"，未映射布局名回退原值
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "passthrough".to_string(),
+    });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("wide".to_string()),
+    });
+    let pass_frame = engine
+        .build_frame(output, 400, 24, &mut measurer)
+        .expect("passthrough frame");
+    assert_eq!(
+        pass_frame.layout.as_ref().map(|sec| sec.text.as_str()),
+        Some("wide")
+    );
+    assert_eq!(
+        pass_frame.mode.as_ref().map(|sec| sec.text.as_str()),
+        Some("[P]")
     );
 }

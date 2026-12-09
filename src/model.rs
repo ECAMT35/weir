@@ -1,5 +1,6 @@
 //! `Weir` 核心领域模型与默认配置定义。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// `river-classic` 管理的 **Output** 唯一标识（对应 Wayland global name）。
@@ -301,6 +302,15 @@ pub struct StylePair {
     pub bg: Color,
 }
 
+/// 单个文本分区（`Layout`、`Mode`、焦点标题、**StatusLine**）的可选样式覆写。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SectionStyle {
+    /// 前景文字颜色覆写（`None` 时回退全局有效 `bar_fg`）。
+    pub fg: Option<Color>,
+    /// 背景填充颜色覆写（`None` 时透出全局有效 `bar_bg`）。
+    pub bg: Option<Color>,
+}
+
 /// 内置默认主题配色配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThemeConfig {
@@ -316,6 +326,14 @@ pub struct ThemeConfig {
     pub bar_unfocused_bg: Option<Color>,
     /// 未持有焦点的 **Bar** 前景色覆写（`None` 时沿用 `bar_fg`）。
     pub bar_unfocused_fg: Option<Color>,
+    /// **Layout** 分区样式覆写。
+    pub layout: SectionStyle,
+    /// **Mode** 分区样式覆写。
+    pub mode: SectionStyle,
+    /// 焦点窗口标题分区样式覆写。
+    pub title: SectionStyle,
+    /// **StatusLine** 分区样式覆写。
+    pub status: SectionStyle,
     /// 焦点 **Output** 上 `Focused` 状态 **Tag** 配色。
     pub tag_focused: StylePair,
     /// 非焦点 **Output** 上 `Focused` 状态 **Tag** 配色。
@@ -337,6 +355,10 @@ impl Default for ThemeConfig {
             bar_focused_fg: None,
             bar_unfocused_bg: None,
             bar_unfocused_fg: None,
+            layout: SectionStyle::default(),
+            mode: SectionStyle::default(),
+            title: SectionStyle::default(),
+            status: SectionStyle::default(),
             tag_focused: StylePair {
                 fg: Color::rgb(0x1a, 0x1b, 0x26),
                 bg: Color::rgb(0x7a, 0xa2, 0xf7),
@@ -380,6 +402,12 @@ impl ThemeConfig {
         } else {
             self.bar_unfocused_fg.unwrap_or(self.bar_fg)
         }
+    }
+
+    /// 返回指定分区的有效前景色（未覆写时回退全局有效 `bar_fg`）。
+    #[must_use]
+    pub fn effective_section_fg(&self, style: SectionStyle, focused: bool) -> Color {
+        style.fg.unwrap_or_else(|| self.effective_bar_fg(focused))
     }
 }
 
@@ -666,6 +694,10 @@ pub struct BarConfig {
     pub section_padding_x: u32,
     /// 默认展示的 **Tag** 标签列表（默认 1–9）。
     pub tag_labels: Vec<String>,
+    /// **Layout** 原始名称到展示字符/图标的映射（映射为空字符串 `""` 时隐藏）。
+    pub layout_aliases: BTreeMap<String, String>,
+    /// **Mode** 原始名称到展示字符/图标的映射（映射为空字符串 `""` 时隐藏，例如 `"normal" = ""`）。
+    pub mode_aliases: BTreeMap<String, String>,
     /// 是否隐藏空闲的默认 **Tag**。
     pub hide_empty_tags: bool,
     /// **Output** 白名单/黑名单过滤规则。
@@ -698,6 +730,8 @@ impl Default for BarConfig {
             tag_padding_x: 8,
             section_padding_x: 10,
             tag_labels: (1..=9).map(|n| n.to_string()).collect(),
+            layout_aliases: BTreeMap::new(),
+            mode_aliases: BTreeMap::new(),
             hide_empty_tags: false,
             outputs: OutputFilterConfig::default(),
             mirror_focus: false,
@@ -708,6 +742,19 @@ impl Default for BarConfig {
             pointer: PointerConfig::default(),
             theme: ThemeConfig::default(),
         }
+    }
+}
+
+impl BarConfig {
+    /// 按别名字典解析 **Layout** 或 **Mode** 的显示文本；未命中时保留原文，命中 `""` 时隐藏。
+    #[must_use]
+    pub fn resolve_display_label<'a>(
+        aliases: &'a BTreeMap<String, String>,
+        raw: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let name = raw.filter(|value| !value.is_empty())?;
+        let mapped = aliases.get(name).map_or(name, String::as_str);
+        (!mapped.is_empty()).then_some(mapped)
     }
 }
 

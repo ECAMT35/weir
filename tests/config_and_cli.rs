@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use weir::config::{load_config_with_env, parse_config_str, resolve_default_config_path_with};
 use weir::error::WeirError;
 use weir::model::{
-    ActionSpec, BarConfig, BarPosition, Color, ExecCommand, PointerBinding, StatusEofPolicy,
+    ActionSpec, BarConfig, BarPosition, Color, ExecCommand, PointerBinding, SectionStyle,
+    StatusEofPolicy,
 };
 
 fn make_temp_dir(prefix: &str) -> PathBuf {
@@ -508,6 +509,110 @@ right = { exec = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] }
     ));
     assert!(matches!(
         parse_config_str("[pointer.tags]\nleft = { exec = [\"\", \"arg\"] }\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+}
+
+#[test]
+fn parses_and_validates_per_section_theme_overrides() {
+    let toml = r##"
+[theme]
+bar_bg = "#00000000"
+
+[theme.layout]
+bg = "#222222"
+
+[theme.mode]
+fg = "#1a1b26"
+bg = "#39c5bb"
+
+[theme.title]
+fg = "#ffffff"
+
+[theme.status]
+fg = "#ebdbb2"
+bg = "#222222a6"
+"##;
+
+    let cfg = parse_config_str(toml).expect("per-section theme overrides should parse");
+    assert_eq!(cfg.theme.bar_bg, Color::rgba(0x00, 0x00, 0x00, 0x00));
+    assert_eq!(
+        cfg.theme.layout,
+        SectionStyle {
+            fg: None,
+            bg: Some(Color::rgb(0x22, 0x22, 0x22)),
+        }
+    );
+    assert_eq!(
+        cfg.theme.mode,
+        SectionStyle {
+            fg: Some(Color::rgb(0x1a, 0x1b, 0x26)),
+            bg: Some(Color::rgb(0x39, 0xc5, 0xbb)),
+        }
+    );
+    assert_eq!(
+        cfg.theme.title,
+        SectionStyle {
+            fg: Some(Color::rgb(0xff, 0xff, 0xff)),
+            bg: None,
+        }
+    );
+    assert_eq!(
+        cfg.theme.status,
+        SectionStyle {
+            fg: Some(Color::rgb(0xeb, 0xdb, 0xb2)),
+            bg: Some(Color::rgba(0x22, 0x22, 0x22, 0xa6)),
+        }
+    );
+
+    assert!(matches!(
+        parse_config_str("[theme.layout]\nbg = \"not-hex\"\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("[theme.status]\nunknown = \"#ffffff\"\n"),
+        Err(WeirError::ConfigParse { .. })
+    ));
+}
+
+#[test]
+fn parses_and_validates_layout_and_mode_aliases() {
+    let toml = r##"
+[layout_aliases]
+"left" = "[]="
+"right" = "=[]"
+"hidden" = ""
+
+[mode_aliases]
+"normal" = ""
+"passthrough" = "[P]"
+"##;
+
+    let cfg = parse_config_str(toml).expect("valid aliases should parse");
+    assert_eq!(
+        cfg.layout_aliases.get("left").map(String::as_str),
+        Some("[]=")
+    );
+    assert_eq!(
+        cfg.layout_aliases.get("right").map(String::as_str),
+        Some("=[]")
+    );
+    assert_eq!(
+        cfg.layout_aliases.get("hidden").map(String::as_str),
+        Some("")
+    );
+    assert_eq!(cfg.mode_aliases.get("normal").map(String::as_str), Some(""));
+    assert_eq!(
+        cfg.mode_aliases.get("passthrough").map(String::as_str),
+        Some("[P]")
+    );
+
+    assert!(matches!(
+        parse_config_str("[layout_aliases]\n\"   \" = \"[]=\"\n"),
+        Err(WeirError::ConfigValidation(_))
+    ));
+    assert!(matches!(
+        parse_config_str("[mode_aliases]\n\"\" = \"[N]\"\n"),
         Err(WeirError::ConfigValidation(_))
     ));
 }

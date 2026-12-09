@@ -2,8 +2,8 @@
 
 use weir::engine::BarEngine;
 use weir::model::{
-    BarConfig, BarHitTarget, Color, CompositorEvent, OutputId, ScaleFactor, SeatId, TagMask,
-    TagNumber,
+    BarConfig, BarHitTarget, Color, CompositorEvent, OutputId, ScaleFactor, SeatId, SectionStyle,
+    TagMask, TagNumber,
 };
 use weir::render::BarRenderer;
 
@@ -811,4 +811,90 @@ fn rejects_undersized_buffer_for_scaled_render() {
         }) if expected == (200 * (logical_height * 2) * 4) as usize
             && actual == (logical_width * logical_height * 4) as usize
     ));
+}
+
+#[test]
+fn renders_transparent_bar_gap_while_preserving_per_section_backgrounds() {
+    let mut config = BarConfig::default();
+    config.sections.title = false;
+    config.theme.bar_bg = Color::rgba(0x00, 0x00, 0x00, 0x00);
+    config.theme.layout = SectionStyle {
+        fg: None,
+        bg: Some(Color::rgb(0x22, 0x22, 0x22)),
+    };
+    config.theme.mode = SectionStyle {
+        fg: Some(Color::rgb(0x11, 0x11, 0x11)),
+        bg: Some(Color::rgb(0x39, 0xc5, 0xbb)),
+    };
+    config.theme.status = SectionStyle {
+        fg: Some(Color::rgb(0x00, 0xff, 0xaa)),
+        bg: Some(Color::rgb(0x30, 0x34, 0x46)),
+    };
+
+    let mut renderer = BarRenderer::new();
+    let height = renderer.bar_height(&config);
+    let width = 800u32;
+
+    let mut engine = BarEngine::new(config.clone());
+    let output = OutputId(1);
+    let seat = SeatId(1);
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: output,
+        tags: TagMask(1),
+    });
+    engine.apply_event(CompositorEvent::OutputLayoutName {
+        output_id: output,
+        name: Some("[]=".to_string()),
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: output,
+    });
+    engine.apply_event(CompositorEvent::SeatMode {
+        seat_id: seat,
+        name: "resize".to_string(),
+    });
+    engine.update_status_line("^fg(#ff5555)CPU^d 12%");
+
+    let frame = engine
+        .build_frame(output, width, height, &mut renderer)
+        .expect("frame should build");
+    let pixels = renderer
+        .render_argb8888(&frame, &config)
+        .expect("render should succeed");
+
+    let layout = frame.layout.as_ref().expect("layout should exist");
+    let mode = frame.mode.as_ref().expect("mode should exist");
+    let status = frame.status.as_ref().expect("status should exist");
+    assert!(frame.title.is_none());
+
+    // Layout、Mode、Status 边缘内边距应为各自的实色背景
+    let layout_bg = argb_le_bytes(Color::rgb(0x22, 0x22, 0x22));
+    let mode_bg = argb_le_bytes(Color::rgb(0x39, 0xc5, 0xbb));
+    let status_bg = argb_le_bytes(Color::rgb(0x30, 0x34, 0x46));
+    let transparent = [0u8; 4];
+
+    let layout_edge_idx = ((layout.bounds.x as u32 + 1) * 4) as usize;
+    let mode_edge_idx = ((mode.bounds.x as u32 + 1) * 4) as usize;
+    let status_edge_idx = ((status.bounds.x as u32 + 1) * 4) as usize;
+    assert_eq!(&pixels[layout_edge_idx..layout_edge_idx + 4], &layout_bg);
+    assert_eq!(&pixels[mode_edge_idx..mode_edge_idx + 4], &mode_bg);
+    assert_eq!(&pixels[status_edge_idx..status_edge_idx + 4], &status_bg);
+
+    // Status 内 ^d 重置应使用 theme.status.fg（#00ffaa）
+    assert!(rect_has_pixel_matching(
+        &pixels,
+        width,
+        status.bounds.x as u32,
+        status.bounds.y as u32,
+        status.bounds.width,
+        status.bounds.height,
+        |px| px == argb_le_bytes(Color::rgb(0x00, 0xff, 0xaa)),
+    ));
+
+    // Mode 与 Status 之间的空白画布区域必须保持全透明
+    let gap_x = (mode.bounds.x as u32 + mode.bounds.width + status.bounds.x as u32) / 2;
+    let gap_idx = ((height / 2 * width + gap_x) * 4) as usize;
+    assert_eq!(&pixels[gap_idx..gap_idx + 4], &transparent);
 }

@@ -1,5 +1,6 @@
 //! 运行时 TOML 配置加载、默认值合并与语义校验。
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -10,8 +11,8 @@ use serde::Deserialize;
 use crate::error::WeirError;
 use crate::model::{
     ActionSpec, BarConfig, BarMargin, BarPosition, Color, ExecCommand, HexColorError,
-    PointerBinding, PointerConfig, SectionsConfig, StatusEofPolicy, StylePair, ThemeConfig,
-    ZoneBindings,
+    PointerBinding, PointerConfig, SectionStyle, SectionsConfig, StatusEofPolicy, StylePair,
+    ThemeConfig, ZoneBindings,
 };
 
 const CONFIG_DIR_NAME: &str = "weir";
@@ -111,6 +112,8 @@ struct RawBarConfig {
     tag_padding_x: Option<u32>,
     section_padding_x: Option<u32>,
     tag_labels: Option<Vec<String>>,
+    layout_aliases: Option<BTreeMap<String, String>>,
+    mode_aliases: Option<BTreeMap<String, String>>,
     hide_empty_tags: Option<bool>,
     outputs: Option<Vec<String>>,
     exclude_outputs: Option<Vec<String>>,
@@ -231,6 +234,10 @@ struct RawThemeConfig {
     bar_focused_fg: Option<String>,
     bar_unfocused_bg: Option<String>,
     bar_unfocused_fg: Option<String>,
+    layout: Option<RawStylePair>,
+    mode: Option<RawStylePair>,
+    title: Option<RawStylePair>,
+    status: Option<RawStylePair>,
     tag_focused: Option<RawStylePair>,
     tag_unfocused: Option<RawStylePair>,
     tag_occupied: Option<RawStylePair>,
@@ -308,6 +315,16 @@ fn merge_and_validate(raw: RawBarConfig) -> Result<BarConfig, WeirError> {
 
     if let Some(hide_empty_tags) = raw.hide_empty_tags {
         cfg.hide_empty_tags = hide_empty_tags;
+    }
+
+    if let Some(aliases) = raw.layout_aliases {
+        validate_alias_map("layout_aliases", &aliases)?;
+        cfg.layout_aliases = aliases;
+    }
+
+    if let Some(aliases) = raw.mode_aliases {
+        validate_alias_map("mode_aliases", &aliases)?;
+        cfg.mode_aliases = aliases;
     }
 
     if let Some(outputs) = raw.outputs {
@@ -479,6 +496,15 @@ pub fn validate_output_names(field: &str, names: &[String]) -> Result<(), WeirEr
     Ok(())
 }
 
+fn validate_alias_map(field: &str, aliases: &BTreeMap<String, String>) -> Result<(), WeirError> {
+    if aliases.keys().any(|key| key.trim().is_empty()) {
+        return Err(WeirError::ConfigValidation(format!(
+            "{field} 中的原始名称键不能为空字符串"
+        )));
+    }
+    Ok(())
+}
+
 /// 校验非空 FIFO 路径（供 TOML 配置解析与 CLI `--fifo` 覆写共用）。
 pub(crate) fn validate_fifo_path(path: &Path) -> Result<(), WeirError> {
     if path.to_string_lossy().trim().is_empty() {
@@ -517,6 +543,18 @@ fn merge_theme(mut base: ThemeConfig, raw: RawThemeConfig) -> Result<ThemeConfig
     if let Some(fg) = raw.bar_unfocused_fg.as_deref() {
         base.bar_unfocused_fg = Some(parse_hex_color(fg)?);
     }
+    if let Some(pair) = raw.layout {
+        base.layout = merge_section_style(base.layout, pair)?;
+    }
+    if let Some(pair) = raw.mode {
+        base.mode = merge_section_style(base.mode, pair)?;
+    }
+    if let Some(pair) = raw.title {
+        base.title = merge_section_style(base.title, pair)?;
+    }
+    if let Some(pair) = raw.status {
+        base.status = merge_section_style(base.status, pair)?;
+    }
     if let Some(pair) = raw.tag_focused {
         base.tag_focused = merge_style_pair(base.tag_focused, pair)?;
     }
@@ -541,6 +579,19 @@ fn merge_style_pair(mut base: StylePair, raw: RawStylePair) -> Result<StylePair,
     }
     if let Some(bg) = raw.bg.as_deref() {
         base.bg = parse_hex_color(bg)?;
+    }
+    Ok(base)
+}
+
+fn merge_section_style(
+    mut base: SectionStyle,
+    raw: RawStylePair,
+) -> Result<SectionStyle, WeirError> {
+    if let Some(fg) = raw.fg.as_deref() {
+        base.fg = Some(parse_hex_color(fg)?);
+    }
+    if let Some(bg) = raw.bg.as_deref() {
+        base.bg = Some(parse_hex_color(bg)?);
     }
     Ok(base)
 }

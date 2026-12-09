@@ -104,7 +104,6 @@ impl BarRenderer {
             })?;
 
         let bar_bg = config.theme.effective_bar_bg(frame.focused);
-        let bar_fg = config.theme.effective_bar_fg(frame.focused);
         pixmap.fill(to_skia_color(bar_bg));
 
         let line_height = self.primary_line_height(config);
@@ -132,26 +131,31 @@ impl BarRenderer {
             frame
                 .layout
                 .as_ref()
-                .map(|sec| (sec.text.as_str(), sec.bounds)),
+                .map(|sec| (sec.text.as_str(), sec.bounds, config.theme.layout)),
             frame
                 .mode
                 .as_ref()
-                .map(|sec| (sec.text.as_str(), sec.bounds)),
+                .map(|sec| (sec.text.as_str(), sec.bounds, config.theme.mode)),
             frame
                 .title
                 .as_ref()
-                .map(|sec| (sec.text.as_str(), sec.bounds)),
+                .map(|sec| (sec.text.as_str(), sec.bounds, config.theme.title)),
         ];
-        for (text, bounds) in text_sections.into_iter().flatten() {
+        for (text, bounds, style) in text_sections.into_iter().flatten() {
+            if let Some(bg) = style.bg {
+                let phys_bounds = scale.scale_rect(bounds);
+                fill_rect(&mut pixmap, phys_bounds, bg, BlendMode::Source);
+            }
             let logical_inset = inset_section_bounds(bounds, config.section_padding_x);
             let phys_inset = scale.scale_rect(logical_inset);
+            let fg = config.theme.effective_section_fg(style, frame.focused);
             self.draw_text(
                 &mut pixmap,
                 TextDrawRequest {
                     text,
                     logical_bounds: logical_inset,
                     phys_bounds: phys_inset,
-                    fg: bar_fg,
+                    fg,
                     config,
                     line_height,
                     scale,
@@ -161,6 +165,10 @@ impl BarRenderer {
         }
 
         if let Some(status) = &frame.status {
+            if let Some(bg) = config.theme.status.bg {
+                let phys_bounds = scale.scale_rect(status.bounds);
+                fill_rect(&mut pixmap, phys_bounds, bg, BlendMode::Source);
+            }
             self.draw_status_section(&mut pixmap, status, config, line_height, scale);
         }
 

@@ -288,23 +288,34 @@ impl BarEngine {
         let focused = focused_seat.is_some();
         let display_seat = self.display_seat_for(output_id);
 
+        let layout_label = BarConfig::resolve_display_label(
+            &self.config.layout_aliases,
+            state.layout_name.as_deref(),
+        );
         let mut layout = allocate_left_section(
             self.config.sections.layout,
-            state.layout_name.as_deref(),
+            layout_label,
             &mut layout_cursor,
             &self.config,
             |text, bounds| LayoutSection { text, bounds },
         );
 
+        let mode_label = BarConfig::resolve_display_label(
+            &self.config.mode_aliases,
+            display_seat.and_then(|seat| seat.mode.as_deref()),
+        );
         let mut mode = allocate_left_section(
             self.config.sections.mode,
-            display_seat.and_then(|seat| seat.mode.as_deref()),
+            mode_label,
             &mut layout_cursor,
             &self.config,
             |text, bounds| ModeSection { text, bounds },
         );
 
-        let default_status_fg = self.config.theme.effective_bar_fg(focused);
+        let default_status_fg = self
+            .config
+            .theme
+            .effective_section_fg(self.config.theme.status, focused);
 
         let status = if self.config.sections.status {
             self.status_line
