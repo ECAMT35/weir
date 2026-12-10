@@ -1402,13 +1402,44 @@ delegate_dispatch2!(WeirApp);
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
 
     use cosmic_text::fontdb;
 
     use super::*;
     use crate::model::BarPosition;
     use crate::render::FontProbeConfig;
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "weir-wayland-test-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn write_executable(&self, name: &str, script: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, script).expect("write probe script");
+            let mut perms = fs::metadata(&path).expect("probe metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).expect("chmod probe");
+            path
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn reload_runtime_config_rebuilds_font_index_on_family_change_even_with_explicit_height() {
@@ -1429,19 +1460,11 @@ mod tests {
         assert_eq!(font_paths.len(), 2, "expected at least 2 system font files");
         let ((family_a, path_a), (family_b, path_b)) = (&font_paths[0], &font_paths[1]);
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "weir-reload-font-test-{}-{nanos}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let config_path = dir.join("config.toml");
-        let count_file = dir.join("probe-calls.log");
-        let payload_a = dir.join("a.txt");
-        let payload_b = dir.join("b.txt");
+        let dir = TestTempDir::new("reload-font");
+        let config_path = dir.0.join("config.toml");
+        let count_file = dir.0.join("probe-calls.log");
+        let payload_a = dir.0.join("a.txt");
+        let payload_b = dir.0.join("b.txt");
         fs::write(
             &payload_a,
             format!("{family_a}\t{}\t20-7e\n", path_a.display()),
@@ -1453,10 +1476,9 @@ mod tests {
         )
         .expect("write payload b");
 
-        let probe = dir.join("fc-match-reload.sh");
-        fs::write(
-            &probe,
-            format!(
+        let probe = dir.write_executable(
+            "fc-match-reload.sh",
+            &format!(
                 "#!/bin/sh\n\
                  printf '%s\\n' \"$4\" >> '{}'\n\
                  if [ \"$4\" = \"FontA\" ]; then\n\
@@ -1468,11 +1490,7 @@ mod tests {
                 payload_a.display(),
                 payload_b.display(),
             ),
-        )
-        .expect("write probe script");
-        let mut perms = fs::metadata(&probe).expect("probe metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&probe, perms).expect("chmod probe");
+        );
 
         fs::write(&config_path, "height = 32\nfont_family = \"FontA\"\n").expect("write initial");
         let initial = config::load_config(Some(&config_path)).expect("load initial");
@@ -1532,20 +1550,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["FontA", "FontB"]
         );
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn reload_engine_config_updates_valid_and_preserves_old_on_invalid() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("weir-reload-test-{}-{nanos}", std::process::id()));
-        fs::create_dir_all(&dir).expect("create temp dir");
-        let path = dir.join("config.toml");
+        let dir = TestTempDir::new("reload");
+        let path = dir.0.join("config.toml");
 
         fs::write(&path, "position = \"bottom\"\nheight = 32\n").expect("write valid");
         let initial = config::load_config(Some(&path)).expect("load initial");
@@ -1564,8 +1574,6 @@ mod tests {
         fs::write(&path, "height = 0\n").expect("write invalid");
         assert!(reload_engine_config(&mut engine, Some(&path)).is_err());
         assert_eq!(engine.config(), &before_invalid);
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

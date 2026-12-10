@@ -1992,24 +1992,25 @@ mod tests {
             .next()
             .expect("shaped glyph")
             .font_id;
-        let face_source = &renderer
-            .font_system
-            .db()
-            .face(first_font_id)
-            .expect("face in db")
-            .source;
-        match face_source {
-            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
-                assert_eq!(path, &ascii2_path);
-            }
-            other => panic!("expected file-backed font face for {ascii2_path:?}, got {other:?}"),
-        }
+        assert_eq!(
+            face_source_path(&renderer, first_font_id),
+            Some(ascii2_path.as_path())
+        );
 
         let probe_calls = fs::read_to_string(&count_file).expect("read count log");
         assert_eq!(
             probe_calls.lines().collect::<Vec<_>>(),
             vec!["CustomAlias", "monospace"]
         );
+    }
+
+    fn face_source_path(renderer: &BarRenderer, id: fontdb::ID) -> Option<&Path> {
+        match &renderer.font_system.db().face(id)?.source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                Some(path.as_path())
+            }
+            fontdb::Source::Binary(_) => None,
+        }
     }
 
     fn render_sample_title(
