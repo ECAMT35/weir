@@ -394,6 +394,7 @@ fn parses_and_validates_pointer_bindings_for_all_zones() {
     assert_eq!(defaults.pointer.tags.scroll_up, PointerBinding::Default);
     assert_eq!(defaults.pointer.tags.scroll_down, PointerBinding::Default);
     assert_eq!(defaults.pointer.status.left, PointerBinding::Default);
+    assert_eq!(defaults.pointer.empty.left, PointerBinding::Default);
 
     let toml = r##"
 [pointer.tags]
@@ -416,6 +417,10 @@ middle = { river = ["close"] }
 [pointer.status]
 left = { exec = "pavucontrol" }
 right = { exec = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] }
+
+[pointer.empty]
+left = { river = "focus-view next" }
+right = "none"
 "##;
 
     let cfg = parse_config_str(toml).expect("valid pointer config should parse");
@@ -477,6 +482,14 @@ right = { exec = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"] }
             "toggle".to_string(),
         ])))
     );
+    assert_eq!(
+        cfg.pointer.empty.left,
+        PointerBinding::Custom(ActionSpec::River(vec![
+            "focus-view".to_string(),
+            "next".to_string(),
+        ]))
+    );
+    assert_eq!(cfg.pointer.empty.right, PointerBinding::Disabled);
 
     // 校验错误情况：未知字段、无效字符串关键字、空指令、同时设置 river 与 exec
     assert!(matches!(

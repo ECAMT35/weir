@@ -538,6 +538,8 @@ pub enum BarZone {
     Title,
     /// **StatusLine** 分区。
     Status,
+    /// Bar 空白留白分区（未落入上述具体区块内的 Bar 区域）。
+    Empty,
 }
 
 /// 坐标命中检测定位到的具体目标区域。
@@ -553,6 +555,8 @@ pub enum BarHitTarget {
     Title,
     /// 命中 **StatusLine** 分区。
     Status,
+    /// 命中 Bar 空白留白分区。
+    Empty,
 }
 
 impl BarHitTarget {
@@ -565,6 +569,7 @@ impl BarHitTarget {
             Self::Mode => BarZone::Mode,
             Self::Title => BarZone::Title,
             Self::Status => BarZone::Status,
+            Self::Empty => BarZone::Empty,
         }
     }
 }
@@ -597,7 +602,7 @@ pub enum ActionSpec {
 /// 单个按钮在某个分区上的绑定策略。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PointerBinding {
-    /// 使用内置默认交互（**Tag** 左/右/滚轮为内置直连控制，其余分区无操作）。
+    /// 使用内置默认交互（**Tag** 左/右/滚轮、**Empty** 左键为内置直连控制，其余分区无操作）。
     #[default]
     Default,
     /// 显式禁用该按钮上的默认动作。
@@ -657,6 +662,8 @@ pub struct PointerConfig {
     pub title: ZoneBindings,
     /// **StatusLine** 分区交互绑定。
     pub status: ZoneBindings,
+    /// Bar 空白留白分区交互绑定。
+    pub empty: ZoneBindings,
 }
 
 impl PointerConfig {
@@ -669,6 +676,7 @@ impl PointerConfig {
             BarZone::Mode => &self.mode,
             BarZone::Title => &self.title,
             BarZone::Status => &self.status,
+            BarZone::Empty => &self.empty,
         }
     }
 }
@@ -1096,7 +1104,7 @@ impl BarFrame {
         {
             return Some(BarHitTarget::Tag(slot.number));
         }
-        [
+        if let Some(target) = [
             (
                 self.layout.as_ref().map(|sec| sec.bounds),
                 BarHitTarget::Layout,
@@ -1116,7 +1124,19 @@ impl BarFrame {
             bounds
                 .filter(|rect| rect.contains_point(x, y))
                 .map(|_| target)
-        })
+        }) {
+            return Some(target);
+        }
+
+        let bar_bounds = Rect {
+            x: 0,
+            y: 0,
+            width: self.width,
+            height: self.height,
+        };
+        bar_bounds
+            .contains_point(x, y)
+            .then_some(BarHitTarget::Empty)
     }
 }
 

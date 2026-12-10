@@ -106,7 +106,7 @@ bg = "#222222"
 # fg = "#ffffff"
 bg = "#222222"
 
-# 可选：全 Bar 五个分区的指针鼠标/滚轮动作覆盖
+# 可选：全 Bar 六个分区的指针鼠标/滚轮动作覆盖（包含中间空白留白区 empty）
 # 支持按键：left / middle / right / scroll_up / scroll_down
 # 支持动作：
 #   "none"                     -> 禁用该按键的默认行为
@@ -137,3 +137,9 @@ bg = "#222222"
 #
 # [pointer.status]
 # middle = { exec = ["foot"] }
+
+[pointer.empty]
+# 空白留白区默认左键已绑定 zoom，可按需改写或设为 "none" 禁用
+left = { river = ["focus-view", "next"] }
+# scroll_up = { river = ["focus-view", "previous"] }
+# scroll_down = { river = ["focus-view", "next"] }

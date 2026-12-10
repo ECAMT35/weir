@@ -519,28 +519,36 @@ impl BarEngine {
         target: BarHitTarget,
         button: PointerButton,
     ) -> Option<PointerAction> {
-        let BarHitTarget::Tag(tag) = target else {
-            return None;
-        };
-
-        let tag_cmd = match button {
-            PointerButton::Left => set_focused_tags_command(tag),
-            PointerButton::Right => RiverCommand {
-                args: vec![
-                    "toggle-focused-tags".to_string(),
-                    TagMask::from_tag(tag).0.to_string(),
-                ],
+        let primary_cmd = match target {
+            BarHitTarget::Tag(tag) => match button {
+                PointerButton::Left => set_focused_tags_command(tag),
+                PointerButton::Right => RiverCommand {
+                    args: vec![
+                        "toggle-focused-tags".to_string(),
+                        TagMask::from_tag(tag).0.to_string(),
+                    ],
+                },
+                PointerButton::ScrollUp | PointerButton::ScrollDown => {
+                    let delta = if button == PointerButton::ScrollUp {
+                        -1
+                    } else {
+                        1
+                    };
+                    let target_tag = cycle_visible_tag(&frame.tags, output.focused_tags, delta)?;
+                    set_focused_tags_command(target_tag)
+                }
+                PointerButton::Middle => return None,
             },
-            PointerButton::ScrollUp | PointerButton::ScrollDown => {
-                let delta = if button == PointerButton::ScrollUp {
-                    -1
-                } else {
-                    1
-                };
-                let target_tag = cycle_visible_tag(&frame.tags, output.focused_tags, delta)?;
-                set_focused_tags_command(target_tag)
-            }
-            PointerButton::Middle => return None,
+            BarHitTarget::Empty => match button {
+                PointerButton::Left => RiverCommand {
+                    args: vec!["zoom".to_string()],
+                },
+                _ => return None,
+            },
+            BarHitTarget::Layout
+            | BarHitTarget::Mode
+            | BarHitTarget::Title
+            | BarHitTarget::Status => return None,
         };
 
         let mut commands = Vec::new();
@@ -552,7 +560,7 @@ impl BarEngine {
                 args: vec!["focus-output".to_string(), name.to_string()],
             });
         }
-        commands.push(tag_cmd);
+        commands.push(primary_cmd);
         Some(PointerAction::River(commands))
     }
 }

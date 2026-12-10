@@ -1174,12 +1174,13 @@ fn maps_hit_bounds_and_default_tag_pointer_actions_across_outputs() {
         Some(BarHitTarget::Status)
     );
 
-    // 标题与右侧 StatusLine 之间的留白及表面外坐标不命中任何分区
+    // 标题与右侧 StatusLine 之间的留白命中 Empty 分区；表面外坐标不命中任何分区
     let gap_x = title_bounds.x + title_bounds.width as i32 + 5;
     assert!(gap_x < status_bounds.x);
-    assert_eq!(frame_a.hit_test(gap_x, 10), None);
+    assert_eq!(frame_a.hit_test(gap_x, 10), Some(BarHitTarget::Empty));
     assert_eq!(frame_a.hit_test(-1, 10), None);
     assert_eq!(frame_a.hit_test(10, 26), None);
+    assert_eq!(frame_a.hit_test(1280, 10), None);
 
     // 2. 默认 Tag 左键聚焦、右键反选、中键无操作
     assert_eq!(
@@ -1271,7 +1272,23 @@ fn maps_hit_bounds_and_default_tag_pointer_actions_across_outputs() {
         }]))
     );
 
-    // 4. 多 Output 跨屏点击：Seat 1 当前聚焦 out_a，点击 out_b 时先 focus-output 再切换 Tag
+    // 4. 默认 Empty 左键触发 zoom（其它按键无操作）；多屏跨屏点击同样先 focus-output
+    assert_eq!(
+        engine.handle_pointer(&frame_a, seat_1, gap_x, 10, PointerButton::Left),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["zoom".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame_a, seat_1, gap_x, 10, PointerButton::Right),
+        None
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame_a, seat_1, gap_x, 10, PointerButton::Middle),
+        None
+    );
+
+    // 5. 多 Output 跨屏点击：Seat 1 当前聚焦 out_a，点击 out_b 时先 focus-output 再切换 Tag 或 zoom
     engine.apply_event(CompositorEvent::OutputFocusedTags {
         output_id: out_b,
         tags: TagMask(1 << 0),
@@ -1288,6 +1305,18 @@ fn maps_hit_bounds_and_default_tag_pointer_actions_across_outputs() {
             },
             RiverCommand {
                 args: vec!["set-focused-tags".into(), "2".into()],
+            },
+        ]))
+    );
+    let empty_x_b = frame_b.tags.last().expect("tag 9").bounds.x + 60;
+    assert_eq!(
+        engine.handle_pointer(&frame_b, seat_1, empty_x_b, 5, PointerButton::Left),
+        Some(PointerAction::River(vec![
+            RiverCommand {
+                args: vec!["focus-output".into(), "HDMI-A-1".into()],
+            },
+            RiverCommand {
+                args: vec!["zoom".into()],
             },
         ]))
     );
@@ -1318,6 +1347,11 @@ left = { exec = ["echo-title", "{title}", "{unknown_brace}"] }
 left = { exec = "awk '{print $1}'" }
 right = { exec = ["sh", "-c", "notify-send \"$1\" \"$2\"", "_", "{status}", "{output}"] }
 scroll_down = { river = ["spawn", "foot"] }
+
+[pointer.empty]
+left = { river = ["focus-view", "next"] }
+scroll_up = { river = ["focus-view", "previous"] }
+right = "none"
 "##;
 
     let config = parse_config_str(toml).expect("valid config");
@@ -1461,6 +1495,80 @@ scroll_down = { river = ["spawn", "foot"] }
         ),
         Some(PointerAction::River(vec![RiverCommand {
             args: vec!["spawn".into(), "foot".into()],
+        }]))
+    );
+
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Vim".into(),
+    });
+    let frame_with_gap = engine
+        .build_frame(out, 640, 26, &mut measurer)
+        .expect("frame with gap");
+    let short_title_bounds = frame_with_gap.title.as_ref().expect("short title").bounds;
+    let short_status_bounds = frame_with_gap.status.as_ref().expect("status").bounds;
+    let gap_x = short_title_bounds.x + short_title_bounds.width as i32 + 5;
+    assert!(gap_x < short_status_bounds.x);
+    assert_eq!(
+        engine.handle_pointer(&frame_with_gap, seat, gap_x, 5, PointerButton::Left),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["focus-view".into(), "next".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame_with_gap, seat, gap_x, 5, PointerButton::ScrollUp),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["focus-view".into(), "previous".into()],
+        }]))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame_with_gap, seat, gap_x, 5, PointerButton::Right),
+        None
+    );
+}
+
+#[test]
+fn empty_zone_works_when_title_section_is_disabled_and_can_be_disabled_by_none() {
+    let toml = r##"
+[sections]
+title = false
+
+[pointer.empty]
+left = "none"
+right = { river = ["zoom"] }
+"##;
+    let config = parse_config_str(toml).expect("valid empty pointer config");
+    let mut engine = BarEngine::new(config);
+    let out = OutputId(1);
+    let seat = SeatId(1);
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out });
+    engine.apply_event(CompositorEvent::SeatAdded { seat_id: seat });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: out,
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "Firefox".into(),
+    });
+
+    let frame = engine
+        .build_frame(out, 640, 24, &mut measurer)
+        .expect("frame should build");
+    assert!(frame.title.is_none());
+
+    let empty_x = frame.tags.last().expect("tag 9").bounds.x + 80;
+    assert_eq!(frame.hit_test(empty_x, 12), Some(BarHitTarget::Empty));
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, empty_x, 12, PointerButton::Left),
+        None
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, empty_x, 12, PointerButton::Right),
+        Some(PointerAction::River(vec![RiverCommand {
+            args: vec!["zoom".into()],
         }]))
     );
 }

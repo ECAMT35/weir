@@ -185,6 +185,7 @@ struct RawPointerConfig {
     mode: Option<RawZoneBindings>,
     title: Option<RawZoneBindings>,
     status: Option<RawZoneBindings>,
+    empty: Option<RawZoneBindings>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -398,6 +399,9 @@ fn merge_pointer_config(
     }
     if let Some(zone) = raw.status {
         base.status = merge_zone_bindings("pointer.status", zone)?;
+    }
+    if let Some(zone) = raw.empty {
+        base.empty = merge_zone_bindings("pointer.empty", zone)?;
     }
     Ok(base)
 }

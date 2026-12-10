@@ -12,7 +12,7 @@ PID_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 PID_FILE="${WEIR_PID_FILE:-${PID_DIR}/weir-blocks.pid}"
 printf '%s\n' "$$" > "$PID_FILE"
 
-# 设为 1 启用 Weir 内联着色标记（^fg/#rrggbb/^d），设为 0 输出纯文本
+# 设为 1 启用 Weir 内联着色标记（^fg(#rrggbb)...^d），设为 0 输出纯文本
 USE_COLOR="${WEIR_BLOCKS_COLOR:-1}"
 
 next_5s=$((SECONDS + 5))
