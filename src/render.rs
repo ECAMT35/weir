@@ -1,7 +1,7 @@
 //! 纯 Rust 像素光栅化器（`cosmic-text` + `tiny-skia` -> ARGB8888）。
 
 use std::collections::{HashMap, HashSet};
-use std::io::{ErrorKind, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -467,10 +467,7 @@ impl BarRenderer {
             .filter(|face| !self.loaded_faces.iter().any(|&(id, _)| id == face.id))
             .map(|face| (face.id, Weight(face.weight.0)))
             .collect();
-        let any_usable = new_faces
-            .iter()
-            .any(|&(face_id, weight)| self.font_system.get_font(face_id, weight).is_some());
-        if !any_usable {
+        if !self.any_face_usable(&new_faces) {
             for (face_id, _) in new_faces {
                 self.font_system.db_mut().remove_face(face_id);
             }
@@ -487,6 +484,12 @@ impl BarRenderer {
         self.no_usable_font_logged = false;
     }
 
+    fn any_face_usable(&mut self, faces: &[(fontdb::ID, Weight)]) -> bool {
+        faces
+            .iter()
+            .any(|&(face_id, weight)| self.font_system.get_font(face_id, weight).is_some())
+    }
+
     fn has_usable_face(&mut self) -> bool {
         if let Some(usable) = self.usable_face_cache {
             return usable;
@@ -501,9 +504,7 @@ impl BarRenderer {
             .faces()
             .map(|face| (face.id, Weight(face.weight.0)))
             .collect();
-        let usable = faces
-            .into_iter()
-            .any(|(face_id, weight)| self.font_system.get_font(face_id, weight).is_some());
+        let usable = self.any_face_usable(&faces);
         self.usable_face_cache = Some(usable);
         usable
     }
@@ -756,6 +757,12 @@ enum FcMatchOutcome {
     Unavailable,
 }
 
+fn kill_and_reap_unavailable(child: &mut std::process::Child) -> FcMatchOutcome {
+    let _ = child.kill();
+    let _ = child.wait();
+    FcMatchOutcome::Unavailable
+}
+
 fn query_fc_match(probe_config: &FontProbeConfig, pattern: &str) -> FcMatchOutcome {
     let mut child = match Command::new(&probe_config.command)
         .args(["-f", "%{family}\t%{file}\n", pattern])
@@ -765,14 +772,11 @@ fn query_fc_match(probe_config: &FontProbeConfig, pattern: &str) -> FcMatchOutco
         .spawn()
     {
         Ok(child) => child,
-        Err(err) if err.kind() == ErrorKind::NotFound => return FcMatchOutcome::Unavailable,
         Err(_) => return FcMatchOutcome::Unavailable,
     };
 
     let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return FcMatchOutcome::Unavailable;
+        return kill_and_reap_unavailable(&mut child);
     };
 
     let (tx, rx) = mpsc::channel();
@@ -786,11 +790,7 @@ fn query_fc_match(probe_config: &FontProbeConfig, pattern: &str) -> FcMatchOutco
     let remaining = deadline.saturating_duration_since(Instant::now());
     let stdout_bytes = match rx.recv_timeout(remaining) {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) | Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return FcMatchOutcome::Unavailable;
-        }
+        Ok(Err(_)) | Err(_) => return kill_and_reap_unavailable(&mut child),
     };
 
     loop {
@@ -804,17 +804,11 @@ fn query_fc_match(probe_config: &FontProbeConfig, pattern: &str) -> FcMatchOutco
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return FcMatchOutcome::Unavailable;
+                    return kill_and_reap_unavailable(&mut child);
                 }
                 std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return FcMatchOutcome::Unavailable;
-            }
+            Err(_) => return kill_and_reap_unavailable(&mut child),
         }
     }
 
@@ -1086,24 +1080,12 @@ mod tests {
         [color.b, color.g, color.r, color.a]
     }
 
-    #[test]
-    fn empty_fontdb_without_system_fallback_renders_background_without_panic() {
-        let dir = TempDirGuard::new("empty-no-fallback");
-        let empty_probe = dir.write_executable("fc-match-empty.sh", "#!/bin/sh\nexit 0\n");
-        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
-            command: empty_probe,
-            timeout: Duration::from_secs(1),
-            allow_system_fallback: false,
-        });
-        let mut config = BarConfig::default();
-        config.theme.title.bg = Some(Color::rgb(0x12, 0x34, 0x56));
-        config.theme.status.bg = Some(Color::rgb(0x65, 0x43, 0x21));
-
-        let height = renderer.bar_height(&config);
-        let expected_min = config.font_size.ceil() as u32 + config.vertical_padding * 2;
-        assert!(height >= expected_min);
-        assert_eq!(renderer.measure_text_width("hello", &config), 0);
-
+    fn render_sample_bar(
+        renderer: &mut BarRenderer,
+        config: &BarConfig,
+        width: u32,
+        height: u32,
+    ) -> (BarFrame, Vec<u8>) {
         let mut engine = BarEngine::new(config.clone());
         let output = OutputId(1);
         let seat = SeatId(1);
@@ -1123,11 +1105,33 @@ mod tests {
         engine.update_status_line("CPU 10%");
 
         let frame = engine
-            .build_frame(output, 400, height, &mut renderer)
+            .build_frame(output, width, height, renderer)
             .expect("frame should build");
         let pixels = renderer
-            .render_argb8888(&frame, &config)
-            .expect("empty fontdb render should succeed without panic");
+            .render_argb8888(&frame, config)
+            .expect("render should succeed without panic");
+        (frame, pixels)
+    }
+
+    #[test]
+    fn empty_fontdb_without_system_fallback_renders_background_without_panic() {
+        let dir = TempDirGuard::new("empty-no-fallback");
+        let empty_probe = dir.write_executable("fc-match-empty.sh", "#!/bin/sh\nexit 0\n");
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: empty_probe,
+            timeout: Duration::from_secs(1),
+            allow_system_fallback: false,
+        });
+        let mut config = BarConfig::default();
+        config.theme.title.bg = Some(Color::rgb(0x12, 0x34, 0x56));
+        config.theme.status.bg = Some(Color::rgb(0x65, 0x43, 0x21));
+
+        let height = renderer.bar_height(&config);
+        let expected_min = config.font_size.ceil() as u32 + config.vertical_padding * 2;
+        assert!(height >= expected_min);
+        assert_eq!(renderer.measure_text_width("hello", &config), 0);
+
+        let (frame, pixels) = render_sample_bar(&mut renderer, &config, 400, height);
         assert_eq!(pixels.len(), (400 * height * 4) as usize);
 
         // Tag 1 (Focused) 与分区背景色块应当正常绘制
@@ -1212,24 +1216,7 @@ mod tests {
         );
 
         let height = no_fallback_renderer.bar_height(&config);
-        let mut engine = BarEngine::new(config.clone());
-        let output = OutputId(1);
-        let seat = SeatId(1);
-        engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
-        engine.apply_event(CompositorEvent::OutputFocusedTags {
-            output_id: output,
-            tags: TagMask(1),
-        });
-        engine.apply_event(CompositorEvent::SeatFocusedOutput {
-            seat_id: seat,
-            output_id: output,
-        });
-        let frame = engine
-            .build_frame(output, 320, height, &mut no_fallback_renderer)
-            .expect("frame should build");
-        let pixels = no_fallback_renderer
-            .render_argb8888(&frame, &config)
-            .expect("corrupt font with no fallback should still render background colors");
+        let (_, pixels) = render_sample_bar(&mut no_fallback_renderer, &config, 320, height);
         assert_eq!(&pixels[0..4], &argb_le_bytes(config.theme.tag_focused.bg));
     }
 
