@@ -1,16 +1,18 @@
 //! 纯 Rust 像素光栅化器（`cosmic-text` + `tiny-skia` -> ARGB8888）。
 
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, SwashImage,
     Weight, Wrap, fontdb,
 };
 use tiny_skia::{BlendMode, Color as SkiaColor, Paint, Pixmap, Rect as SkiaRect, Transform};
-use tracing::debug;
+use tracing::{debug, error};
 
 use crate::engine::TextMeasurer;
 use crate::error::WeirError;
@@ -18,12 +20,34 @@ use crate::model::{
     BarConfig, BarFrame, Color, Rect, ScaleFactor, StatusSection, StylePair, TagVisualState,
 };
 
+/// 内部字体探针配置接缝（支持测试注入探针命令、超时上限与系统字体回退开关）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FontProbeConfig {
+    /// 字体查询命令路径或可执行文件名（默认 `"fc-match"`）。
+    pub(crate) command: PathBuf,
+    /// 单次探针执行超时上限（默认 `2s`）。
+    pub(crate) timeout: Duration,
+    /// 当探针不可用、无结果或匹配字体无法产生可用字面时，是否允许回退至系统全量字体扫描。
+    pub(crate) allow_system_fallback: bool,
+}
+
+impl Default for FontProbeConfig {
+    fn default() -> Self {
+        Self {
+            command: PathBuf::from("fc-match"),
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: true,
+        }
+    }
+}
+
 /// 基于 `cosmic-text` 与 `tiny-skia` 的纯 CPU 状态栏渲染器。
 ///
 /// 默认通过 `fc-match` 按需懒加载主字体与缺失字符回退字体，避免启动时全盘扫描系统字体库；
 /// 若运行环境未安装 `fc-match`，自动回退至 `fontdb` 全量系统字体发现。
 pub struct BarRenderer {
     locale: String,
+    probe_config: FontProbeConfig,
     font_system: FontSystem,
     swash_cache: SwashCache,
     loaded_font_files: HashSet<PathBuf>,
@@ -31,6 +55,8 @@ pub struct BarRenderer {
     resolved_families: HashMap<String, Option<String>>,
     covered_chars: HashSet<char>,
     system_fonts_loaded: bool,
+    usable_face_cache: Option<bool>,
+    no_usable_font_logged: bool,
 }
 
 impl std::fmt::Debug for BarRenderer {
@@ -52,17 +78,26 @@ impl BarRenderer {
     /// 初始化按需字体解析器与字形光栅化缓存。
     #[must_use]
     pub fn new() -> Self {
+        Self::with_probe_config(FontProbeConfig::default())
+    }
+
+    /// 使用指定探针配置构造渲染器（内部测试接缝，避免修改全局环境变量）。
+    #[must_use]
+    pub(crate) fn with_probe_config(probe_config: FontProbeConfig) -> Self {
         let locale = detect_locale();
         let db = fontdb::Database::new();
         Self {
             font_system: FontSystem::new_with_locale_and_db(locale.clone(), db),
             locale,
+            probe_config,
             swash_cache: SwashCache::new(),
             loaded_font_files: HashSet::new(),
             loaded_faces: Vec::new(),
             resolved_families: HashMap::new(),
             covered_chars: HashSet::new(),
             system_fonts_loaded: false,
+            usable_face_cache: None,
+            no_usable_font_logged: false,
         }
     }
 
@@ -140,6 +175,10 @@ impl BarRenderer {
         pixmap.fill(to_skia_color(bar_bg));
 
         let line_height = self.primary_line_height(config);
+        if !self.has_usable_face() && !self.no_usable_font_logged {
+            error!("字体库无任何可用字面，跳过文本整形并仅绘制背景与色块");
+            self.no_usable_font_logged = true;
+        }
 
         for slot in &frame.tags {
             let style = tag_style(slot.state, frame.focused, config);
@@ -238,7 +277,10 @@ impl BarRenderer {
             if phys_x0 >= phys_inset_right {
                 break;
             }
-            let buffer = self.shape_single_line(segment.text, config, line_height, None);
+            let Some(buffer) = self.shape_single_line(segment.text, config, line_height, None)
+            else {
+                continue;
+            };
             let seg_logical_w = buffer_max_line_width(&buffer);
             let next_logical_x =
                 logical_cursor_x.saturating_add(i32::try_from(seg_logical_w).unwrap_or(i32::MAX));
@@ -274,15 +316,18 @@ impl BarRenderer {
         }
     }
 
-    /// 共享单行文本整形辅助函数（先按需加载主字体与缺失字符回退字体）。
+    /// 共享单行文本整形辅助函数（先按需加载主字体与缺失字符回退字体；无可用字面时安全跳过整形）。
     fn shape_single_line(
         &mut self,
         text: &str,
         config: &BarConfig,
         line_height: f32,
         max_size: Option<(f32, f32)>,
-    ) -> Buffer {
+    ) -> Option<Buffer> {
         self.ensure_fonts_for_text(text, config);
+        if !self.has_usable_face() {
+            return None;
+        }
         let metrics = Metrics::new(config.font_size, line_height);
         let mut buffer = Buffer::new(&mut self.font_system, metrics);
         let attrs = build_attrs(config, &self.resolved_families);
@@ -299,7 +344,7 @@ impl BarRenderer {
             borrowed.shape_until_scroll(false);
         }
 
-        buffer
+        Some(buffer)
     }
 
     /// 确保当前配置的主字体与文本涉及的字符回退字体均已装载。
@@ -320,7 +365,7 @@ impl BarRenderer {
             }
 
             let pattern = format!(":charset={:x}", ch as u32);
-            match query_fc_match(&pattern) {
+            match query_fc_match(&self.probe_config, &pattern) {
                 FcMatchOutcome::Matched { path, .. } => {
                     if self.load_font_file_once(&path) {
                         db_changed = true;
@@ -356,24 +401,35 @@ impl BarRenderer {
             return;
         }
 
-        match query_fc_match(requested) {
+        match query_fc_match(&self.probe_config, requested) {
             FcMatchOutcome::Matched { family, path } => {
+                let already_loaded = self.loaded_font_files.contains(&path);
                 let mut db_changed = self.load_font_file_once(&path);
-                if requested == "monospace" && !family.is_empty() {
-                    self.font_system.db_mut().set_monospace_family(&family);
-                    db_changed = true;
-                }
-                let resolved = (!family.is_empty()).then_some(family);
-                self.resolved_families
-                    .insert(requested.to_string(), resolved);
-                if db_changed {
-                    self.refresh_font_system();
+                if (db_changed || already_loaded) && self.has_usable_face() {
+                    if requested == "monospace" && !family.is_empty() {
+                        self.font_system.db_mut().set_monospace_family(&family);
+                        db_changed = true;
+                    }
+                    let resolved = (!family.is_empty()).then_some(family);
+                    self.resolved_families
+                        .insert(requested.to_string(), resolved);
+                    if db_changed {
+                        self.refresh_font_system();
+                    }
+                } else {
+                    debug!(
+                        requested = requested,
+                        path = %path.display(),
+                        "主字体未产生可用字面，回退至系统全量字体扫描"
+                    );
+                    self.fallback_to_system_fonts();
                 }
             }
-            FcMatchOutcome::NoResult => {
-                self.resolved_families.insert(requested.to_string(), None);
-            }
-            FcMatchOutcome::Unavailable => {
+            FcMatchOutcome::NoResult | FcMatchOutcome::Unavailable => {
+                debug!(
+                    requested = requested,
+                    "主字体查询无结果或探针不可用，回退至系统全量字体扫描"
+                );
                 self.fallback_to_system_fonts();
             }
         }
@@ -399,12 +455,57 @@ impl BarRenderer {
             debug!(path = %path.display(), error = %err, "按需加载字体文件失败");
             return false;
         }
-        self.loaded_font_files.insert(path.to_path_buf());
-        if self.font_system.db().len() > before {
-            self.sync_loaded_faces();
-            return true;
+        if self.font_system.db().len() <= before {
+            debug!(path = %path.display(), "字体文件未向字体库添加任何字面");
+            return false;
         }
-        false
+        self.invalidate_usable_face_cache();
+        let new_faces: Vec<(fontdb::ID, Weight)> = self
+            .font_system
+            .db()
+            .faces()
+            .filter(|face| !self.loaded_faces.iter().any(|&(id, _)| id == face.id))
+            .map(|face| (face.id, Weight(face.weight.0)))
+            .collect();
+        let any_usable = new_faces
+            .iter()
+            .any(|&(face_id, weight)| self.font_system.get_font(face_id, weight).is_some());
+        if !any_usable {
+            for (face_id, _) in new_faces {
+                self.font_system.db_mut().remove_face(face_id);
+            }
+            debug!(path = %path.display(), "字体文件未包含可打开的可用字面");
+            return false;
+        }
+        self.loaded_font_files.insert(path.to_path_buf());
+        self.sync_loaded_faces();
+        true
+    }
+
+    fn invalidate_usable_face_cache(&mut self) {
+        self.usable_face_cache = None;
+        self.no_usable_font_logged = false;
+    }
+
+    fn has_usable_face(&mut self) -> bool {
+        if let Some(usable) = self.usable_face_cache {
+            return usable;
+        }
+        if self.font_system.db().is_empty() {
+            self.usable_face_cache = Some(false);
+            return false;
+        }
+        let faces: Vec<(fontdb::ID, Weight)> = self
+            .font_system
+            .db()
+            .faces()
+            .map(|face| (face.id, Weight(face.weight.0)))
+            .collect();
+        let usable = faces
+            .into_iter()
+            .any(|(face_id, weight)| self.font_system.get_font(face_id, weight).is_some());
+        self.usable_face_cache = Some(usable);
+        usable
     }
 
     fn sync_loaded_faces(&mut self) {
@@ -419,15 +520,23 @@ impl BarRenderer {
     fn refresh_font_system(&mut self) {
         let db = std::mem::replace(self.font_system.db_mut(), fontdb::Database::new());
         self.font_system = FontSystem::new_with_locale_and_db(self.locale.clone(), db);
+        self.invalidate_usable_face_cache();
     }
 
     fn fallback_to_system_fonts(&mut self) {
         if self.system_fonts_loaded {
             return;
         }
+        if !self.probe_config.allow_system_fallback {
+            debug!("已禁用系统字体回退，保留当前字体库状态");
+            self.system_fonts_loaded = true;
+            self.invalidate_usable_face_cache();
+            return;
+        }
         debug!("fc-match 不可用，回退至全系统字体扫描");
         self.font_system.db_mut().load_system_fonts();
         self.sync_loaded_faces();
+        self.invalidate_usable_face_cache();
         self.system_fonts_loaded = true;
         self.refresh_font_system();
     }
@@ -435,7 +544,9 @@ impl BarRenderer {
     /// 基于主字体（或默认系统字体）度量计算逻辑行高。
     fn primary_line_height(&mut self, config: &BarConfig) -> f32 {
         let fallback = (config.font_size * 1.25).ceil().max(config.font_size);
-        let buffer = self.shape_single_line("Ag", config, fallback, None);
+        let Some(buffer) = self.shape_single_line("Ag", config, fallback, None) else {
+            return fallback;
+        };
 
         let Some((font_id, font_weight)) = buffer
             .layout_runs()
@@ -475,7 +586,7 @@ impl BarRenderer {
             return;
         }
 
-        let buffer = self.shape_single_line(
+        let Some(buffer) = self.shape_single_line(
             req.text,
             req.config,
             req.line_height,
@@ -483,7 +594,9 @@ impl BarRenderer {
                 req.logical_bounds.width as f32,
                 req.logical_bounds.height as f32,
             )),
-        );
+        ) else {
+            return;
+        };
 
         let scale_f32 = req.scale.as_f32();
         let phys_line_height = req.line_height * scale_f32;
@@ -550,7 +663,9 @@ impl TextMeasurer for BarRenderer {
             return 0;
         }
         let line_height = self.primary_line_height(config);
-        let buffer = self.shape_single_line(text, config, line_height, None);
+        let Some(buffer) = self.shape_single_line(text, config, line_height, None) else {
+            return 0;
+        };
         buffer_max_line_width(&buffer)
     }
 }
@@ -641,19 +756,69 @@ enum FcMatchOutcome {
     Unavailable,
 }
 
-fn query_fc_match(pattern: &str) -> FcMatchOutcome {
-    let output = match Command::new("fc-match")
+fn query_fc_match(probe_config: &FontProbeConfig, pattern: &str) -> FcMatchOutcome {
+    let mut child = match Command::new(&probe_config.command)
         .args(["-f", "%{family}\t%{file}\n", pattern])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     {
-        Ok(out) => out,
+        Ok(child) => child,
         Err(err) if err.kind() == ErrorKind::NotFound => return FcMatchOutcome::Unavailable,
-        Err(_) => return FcMatchOutcome::NoResult,
+        Err(_) => return FcMatchOutcome::Unavailable,
     };
-    if !output.status.success() {
-        return FcMatchOutcome::NoResult;
+
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return FcMatchOutcome::Unavailable;
+    };
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let res = stdout.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send(res);
+    });
+
+    let deadline = Instant::now() + probe_config.timeout;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout_bytes = match rx.recv_timeout(remaining) {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(_)) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return FcMatchOutcome::Unavailable;
+        }
+    };
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return FcMatchOutcome::NoResult;
+                }
+                break;
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return FcMatchOutcome::Unavailable;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(5)));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return FcMatchOutcome::Unavailable;
+            }
+        }
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let Some(line) = stdout.lines().next() else {
         return FcMatchOutcome::NoResult;
     };
@@ -875,4 +1040,269 @@ fn blend_src_over(dst: &mut [u8], src: Color) {
     dst[1] = (src_g + (u16::from(dst[1]) * inv_a) / 255).min(255) as u8;
     dst[2] = (src_b + (u16::from(dst[2]) * inv_a) / 255).min(255) as u8;
     dst[3] = (a + (u16::from(dst[3]) * inv_a) / 255).min(255) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::engine::BarEngine;
+    use crate::model::{CompositorEvent, OutputId, SeatId, TagMask};
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "weir-render-test-{prefix}-{}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+
+        fn write_executable(&self, name: &str, script: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, script).expect("write probe script");
+            let mut perms = fs::metadata(&path).expect("script metadata").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).expect("chmod probe script");
+            path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn argb_le_bytes(color: Color) -> [u8; 4] {
+        [color.b, color.g, color.r, color.a]
+    }
+
+    #[test]
+    fn empty_fontdb_without_system_fallback_renders_background_without_panic() {
+        let dir = TempDirGuard::new("empty-no-fallback");
+        let empty_probe = dir.write_executable("fc-match-empty.sh", "#!/bin/sh\nexit 0\n");
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: empty_probe,
+            timeout: Duration::from_secs(1),
+            allow_system_fallback: false,
+        });
+        let mut config = BarConfig::default();
+        config.theme.title.bg = Some(Color::rgb(0x12, 0x34, 0x56));
+        config.theme.status.bg = Some(Color::rgb(0x65, 0x43, 0x21));
+
+        let height = renderer.bar_height(&config);
+        let expected_min = config.font_size.ceil() as u32 + config.vertical_padding * 2;
+        assert!(height >= expected_min);
+        assert_eq!(renderer.measure_text_width("hello", &config), 0);
+
+        let mut engine = BarEngine::new(config.clone());
+        let output = OutputId(1);
+        let seat = SeatId(1);
+        engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+        engine.apply_event(CompositorEvent::OutputFocusedTags {
+            output_id: output,
+            tags: TagMask(1),
+        });
+        engine.apply_event(CompositorEvent::SeatFocusedOutput {
+            seat_id: seat,
+            output_id: output,
+        });
+        engine.apply_event(CompositorEvent::SeatFocusedView {
+            seat_id: seat,
+            title: "Terminal".to_string(),
+        });
+        engine.update_status_line("CPU 10%");
+
+        let frame = engine
+            .build_frame(output, 400, height, &mut renderer)
+            .expect("frame should build");
+        let pixels = renderer
+            .render_argb8888(&frame, &config)
+            .expect("empty fontdb render should succeed without panic");
+        assert_eq!(pixels.len(), (400 * height * 4) as usize);
+
+        // Tag 1 (Focused) 与分区背景色块应当正常绘制
+        assert_eq!(&pixels[0..4], &argb_le_bytes(config.theme.tag_focused.bg));
+        let title = frame.title.as_ref().expect("title section");
+        let title_idx = (title.bounds.x as u32 * 4) as usize;
+        assert_eq!(
+            &pixels[title_idx..title_idx + 4],
+            &argb_le_bytes(Color::rgb(0x12, 0x34, 0x56))
+        );
+        let status = frame.status.as_ref().expect("status section");
+        let status_idx = (status.bounds.x as u32 * 4) as usize;
+        assert_eq!(
+            &pixels[status_idx..status_idx + 4],
+            &argb_le_bytes(Color::rgb(0x65, 0x43, 0x21))
+        );
+    }
+
+    #[test]
+    fn empty_probe_result_falls_back_to_system_fonts_without_sticky_failure_cache() {
+        let dir = TempDirGuard::new("empty-fallback");
+        let empty_probe = dir.write_executable("fc-match-empty.sh", "#!/bin/sh\nexit 0\n");
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: empty_probe,
+            timeout: Duration::from_secs(1),
+            allow_system_fallback: true,
+        });
+        let config = BarConfig::default();
+
+        assert!(
+            renderer.measure_text_width("Hello", &config) > 0,
+            "should fall back to system fonts when primary probe returns no result"
+        );
+        assert!(renderer.system_fonts_loaded);
+        assert!(
+            !renderer.resolved_families.contains_key("monospace"),
+            "failed primary lookup must not leave a sticky failure cache entry"
+        );
+    }
+
+    #[test]
+    fn corrupt_primary_font_falls_back_without_counting_bad_file_or_sticky_cache() {
+        let dir = TempDirGuard::new("corrupt-primary");
+        let corrupt_font = dir.0.join("corrupt.ttf");
+        fs::write(&corrupt_font, b"not a valid sfnt font file").expect("write corrupt font");
+        let probe = dir.write_executable(
+            "fc-match-corrupt.sh",
+            &format!(
+                "#!/bin/sh\nprintf 'CorruptMono\\t{}\\n'\n",
+                corrupt_font.display()
+            ),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe.clone(),
+            timeout: Duration::from_secs(1),
+            allow_system_fallback: true,
+        });
+        let config = BarConfig {
+            font_family: Some("CorruptMono".to_string()),
+            ..BarConfig::default()
+        };
+
+        assert!(
+            renderer.measure_text_width("Hello", &config) > 0,
+            "corrupt primary font should fall back to system fonts"
+        );
+        assert_eq!(renderer.loaded_font_file_count(), 0);
+        assert!(!renderer.resolved_families.contains_key("CorruptMono"));
+
+        let mut no_fallback_renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(1),
+            allow_system_fallback: false,
+        });
+        assert_eq!(no_fallback_renderer.measure_text_width("Hello", &config), 0);
+        assert_eq!(no_fallback_renderer.loaded_font_file_count(), 0);
+        assert!(
+            !no_fallback_renderer
+                .resolved_families
+                .contains_key("CorruptMono")
+        );
+
+        let height = no_fallback_renderer.bar_height(&config);
+        let mut engine = BarEngine::new(config.clone());
+        let output = OutputId(1);
+        let seat = SeatId(1);
+        engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+        engine.apply_event(CompositorEvent::OutputFocusedTags {
+            output_id: output,
+            tags: TagMask(1),
+        });
+        engine.apply_event(CompositorEvent::SeatFocusedOutput {
+            seat_id: seat,
+            output_id: output,
+        });
+        let frame = engine
+            .build_frame(output, 320, height, &mut no_fallback_renderer)
+            .expect("frame should build");
+        let pixels = no_fallback_renderer
+            .render_argb8888(&frame, &config)
+            .expect("corrupt font with no fallback should still render background colors");
+        assert_eq!(&pixels[0..4], &argb_le_bytes(config.theme.tag_focused.bg));
+    }
+
+    #[test]
+    fn unavailable_or_timed_out_probe_falls_back_without_hanging() {
+        let dir = TempDirGuard::new("timeout-unavailable");
+        let nonexistent = dir.0.join("missing-fc-match");
+        let mut missing_renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: nonexistent,
+            timeout: Duration::from_secs(1),
+            allow_system_fallback: true,
+        });
+        let config = BarConfig::default();
+        assert!(missing_renderer.measure_text_width("Hello", &config) > 0);
+        assert!(missing_renderer.system_fonts_loaded);
+        assert!(!missing_renderer.resolved_families.contains_key("monospace"));
+
+        let slow_probe = dir.write_executable("fc-match-slow.sh", "#!/bin/sh\nsleep 5\n");
+        let mut slow_renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: slow_probe,
+            timeout: Duration::from_millis(60),
+            allow_system_fallback: true,
+        });
+        let started = Instant::now();
+        assert!(slow_renderer.measure_text_width("Hello", &config) > 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "probe timeout should bound execution promptly"
+        );
+        assert!(slow_renderer.system_fonts_loaded);
+    }
+
+    #[test]
+    fn usable_face_cache_invalidates_on_load_fallback_and_refresh() {
+        let dir = TempDirGuard::new("cache-invalidation");
+        let empty_probe = dir.write_executable("fc-match-empty.sh", "#!/bin/sh\nexit 0\n");
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: empty_probe,
+            timeout: Duration::from_secs(1),
+            allow_system_fallback: true,
+        });
+
+        assert!(!renderer.has_usable_face());
+        assert_eq!(renderer.usable_face_cache, Some(false));
+
+        // 触发系统字体回退应使缓存失效并重新发现可用字面
+        renderer.fallback_to_system_fonts();
+        assert_eq!(renderer.usable_face_cache, None);
+        assert!(renderer.has_usable_face());
+        assert_eq!(renderer.usable_face_cache, Some(true));
+
+        // 从已加载系统库中取一个真实字体文件路径验证按需装载与 refresh 失效
+        let sample_path = renderer
+            .font_system
+            .db()
+            .faces()
+            .find_map(|face| match &face.source {
+                fontdb::Source::File(path) => Some(path.clone()),
+                _ => None,
+            })
+            .expect("system fonts should include at least one file-backed face");
+
+        let mut file_renderer = BarRenderer::with_probe_config(FontProbeConfig::default());
+        assert!(!file_renderer.has_usable_face());
+        assert_eq!(file_renderer.usable_face_cache, Some(false));
+
+        assert!(file_renderer.load_font_file_once(&sample_path));
+        assert_eq!(file_renderer.usable_face_cache, None);
+        assert!(file_renderer.has_usable_face());
+        assert_eq!(file_renderer.usable_face_cache, Some(true));
+
+        file_renderer.refresh_font_system();
+        assert_eq!(file_renderer.usable_face_cache, None);
+        assert!(file_renderer.has_usable_face());
+    }
 }
