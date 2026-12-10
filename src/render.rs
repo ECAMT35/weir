@@ -51,9 +51,13 @@ pub struct BarRenderer {
     font_system: FontSystem,
     swash_cache: SwashCache,
     loaded_font_files: HashSet<PathBuf>,
+    failed_font_files: HashSet<PathBuf>,
     loaded_faces: Vec<(fontdb::ID, Weight)>,
     resolved_families: HashMap<String, Option<String>>,
+    active_index_family: Option<String>,
+    font_index: Vec<FontIndexEntry>,
     covered_chars: HashSet<char>,
+    missing_chars: HashSet<char>,
     system_fonts_loaded: bool,
     usable_face_cache: Option<bool>,
     no_usable_font_logged: bool,
@@ -92,9 +96,13 @@ impl BarRenderer {
             probe_config,
             swash_cache: SwashCache::new(),
             loaded_font_files: HashSet::new(),
+            failed_font_files: HashSet::new(),
             loaded_faces: Vec::new(),
             resolved_families: HashMap::new(),
+            active_index_family: None,
+            font_index: Vec::new(),
             covered_chars: HashSet::new(),
+            missing_chars: HashSet::new(),
             system_fonts_loaded: false,
             usable_face_cache: None,
             no_usable_font_logged: false,
@@ -347,16 +355,96 @@ impl BarRenderer {
         Some(buffer)
     }
 
-    /// 确保当前配置的主字体与文本涉及的字符回退字体均已装载。
+    /// 按配置目标字体族一次性预热内存字体索引并装载首个可用主字体（幂等）。
+    pub fn warm_font_index(&mut self, config: &BarConfig) {
+        if self.system_fonts_loaded {
+            return;
+        }
+        let requested = requested_font_family(config);
+        if self.active_index_family.as_deref() == Some(requested) {
+            return;
+        }
+
+        self.active_index_family = None;
+        self.font_index.clear();
+        self.missing_chars.clear();
+        self.covered_chars.clear();
+        self.failed_font_files.clear();
+        self.resolved_families.clear();
+
+        let entries = match query_fc_match_series(&self.probe_config, requested) {
+            FcMatchSeriesOutcome::Entries(entries) if !entries.is_empty() => entries,
+            FcMatchSeriesOutcome::Entries(_)
+            | FcMatchSeriesOutcome::NoResult
+            | FcMatchSeriesOutcome::Unavailable => {
+                debug!(
+                    requested = requested,
+                    "主字体索引查询无结果或探针不可用，回退至系统全量字体扫描"
+                );
+                self.fallback_to_system_fonts();
+                return;
+            }
+        };
+
+        let mut primary_resolved = false;
+        for entry in &entries {
+            if self.failed_font_files.contains(&entry.path) {
+                continue;
+            }
+            let already_loaded = self.loaded_font_files.contains(&entry.path);
+            let mut db_changed = if already_loaded {
+                false
+            } else if self.load_font_file_once(&entry.path) {
+                true
+            } else {
+                self.failed_font_files.insert(entry.path.clone());
+                continue;
+            };
+
+            if self.has_usable_face() {
+                if requested == "monospace" && !entry.family.is_empty() {
+                    self.font_system
+                        .db_mut()
+                        .set_monospace_family(&entry.family);
+                    db_changed = true;
+                }
+                let resolved = (!entry.family.is_empty()).then(|| entry.family.clone());
+                self.resolved_families
+                    .insert(requested.to_string(), resolved);
+                if db_changed {
+                    self.refresh_font_system();
+                }
+                primary_resolved = true;
+                break;
+            }
+        }
+
+        if primary_resolved {
+            self.active_index_family = Some(requested.to_string());
+            self.font_index = entries;
+        } else {
+            debug!(
+                requested = requested,
+                "索引中全部候选字体均未产生可用字面，回退至系统全量字体扫描"
+            );
+            self.resolved_families.clear();
+            self.fallback_to_system_fonts();
+        }
+    }
+
+    /// 确保当前配置的主字体与文本涉及的字符回退字体均已装载（渲染与测量期零子进程派生）。
     fn ensure_fonts_for_text(&mut self, text: &str, config: &BarConfig) {
-        self.ensure_primary_font(config);
+        self.warm_font_index(config);
         if self.system_fonts_loaded {
             return;
         }
 
         let mut db_changed = false;
         for ch in text.chars() {
-            if ch.is_control() || self.covered_chars.contains(&ch) {
+            if ch.is_control()
+                || self.covered_chars.contains(&ch)
+                || self.missing_chars.contains(&ch)
+            {
                 continue;
             }
             if self.loaded_face_has_char(ch) {
@@ -364,75 +452,45 @@ impl BarRenderer {
                 continue;
             }
 
-            let pattern = format!(":charset={:x}", ch as u32);
-            match query_fc_match(&self.probe_config, &pattern) {
-                FcMatchOutcome::Matched { path, .. } => {
-                    if self.load_font_file_once(&path) {
-                        db_changed = true;
-                    }
-                    self.covered_chars.insert(ch);
-                }
-                FcMatchOutcome::NoResult => {
-                    self.covered_chars.insert(ch);
-                }
-                FcMatchOutcome::Unavailable => {
-                    self.fallback_to_system_fonts();
-                    return;
-                }
+            if self.try_load_fallback_for_char(ch, &mut db_changed) {
+                self.covered_chars.insert(ch);
+            } else {
+                self.missing_chars.insert(ch);
             }
         }
 
         if db_changed {
+            // 新字体入库时清空缺失字符集，允许后续帧复核此前被判缺失的字符。
+            self.missing_chars.clear();
             self.refresh_font_system();
         }
     }
 
-    /// 按配置主字体名（默认 `"monospace"`）解析并按需装载单个主字体文件。
-    fn ensure_primary_font(&mut self, config: &BarConfig) {
-        if self.system_fonts_loaded {
-            return;
-        }
-        let requested = config
-            .font_family
-            .as_deref()
-            .filter(|family| !family.trim().is_empty())
-            .unwrap_or("monospace");
-        if self.resolved_families.contains_key(requested) {
-            return;
-        }
-
-        match query_fc_match(&self.probe_config, requested) {
-            FcMatchOutcome::Matched { family, path } => {
-                let already_loaded = self.loaded_font_files.contains(&path);
-                let mut db_changed = self.load_font_file_once(&path);
-                if (db_changed || already_loaded) && self.has_usable_face() {
-                    if requested == "monospace" && !family.is_empty() {
-                        self.font_system.db_mut().set_monospace_family(&family);
-                        db_changed = true;
-                    }
-                    let resolved = (!family.is_empty()).then_some(family);
-                    self.resolved_families
-                        .insert(requested.to_string(), resolved);
-                    if db_changed {
-                        self.refresh_font_system();
-                    }
-                } else {
-                    debug!(
-                        requested = requested,
-                        path = %path.display(),
-                        "主字体未产生可用字面，回退至系统全量字体扫描"
-                    );
-                    self.fallback_to_system_fonts();
+    /// 在纯内存区间索引中按优先级顺序尝试加载覆盖目标字符的首个有效候选字体文件。
+    fn try_load_fallback_for_char(&mut self, ch: char, db_changed: &mut bool) -> bool {
+        let cp = ch as u32;
+        for idx in 0..self.font_index.len() {
+            let path = {
+                let entry = &self.font_index[idx];
+                if self.failed_font_files.contains(&entry.path)
+                    || self.loaded_font_files.contains(&entry.path)
+                    || !charset_contains(&entry.charset, cp)
+                {
+                    continue;
                 }
-            }
-            FcMatchOutcome::NoResult | FcMatchOutcome::Unavailable => {
-                debug!(
-                    requested = requested,
-                    "主字体查询无结果或探针不可用，回退至系统全量字体扫描"
-                );
-                self.fallback_to_system_fonts();
+                entry.path.clone()
+            };
+
+            if self.load_font_file_once(&path) {
+                *db_changed = true;
+                if self.loaded_face_has_char(ch) {
+                    return true;
+                }
+            } else {
+                self.failed_font_files.insert(path);
             }
         }
+        false
     }
 
     fn loaded_face_has_char(&mut self, ch: char) -> bool {
@@ -528,6 +586,8 @@ impl BarRenderer {
         if self.system_fonts_loaded {
             return;
         }
+        self.active_index_family = None;
+        self.font_index.clear();
         if !self.probe_config.allow_system_fallback {
             debug!("已禁用系统字体回退，保留当前字体库状态");
             self.system_fonts_loaded = true;
@@ -722,12 +782,21 @@ struct ClipBounds {
     max_y: i32,
 }
 
+fn requested_font_family(config: &BarConfig) -> &str {
+    config
+        .font_family
+        .as_deref()
+        .map(str::trim)
+        .filter(|family| !family.is_empty())
+        .unwrap_or("monospace")
+}
+
 fn build_attrs<'a>(
     config: &'a BarConfig,
     resolved_families: &'a HashMap<String, Option<String>>,
 ) -> Attrs<'a> {
     let base = Attrs::new();
-    match config.font_family.as_deref() {
+    match config.font_family.as_deref().map(str::trim) {
         Some(family) if !family.is_empty() => {
             let effective = resolved_families
                 .get(family)
@@ -751,53 +820,177 @@ fn detect_locale() -> String {
     "en-US".to_string()
 }
 
-enum FcMatchOutcome {
-    Matched { family: String, path: PathBuf },
+const MAX_PROBE_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FontIndexEntry {
+    family: String,
+    path: PathBuf,
+    charset: Vec<(u32, u32)>,
+}
+
+enum FcMatchSeriesOutcome {
+    Entries(Vec<FontIndexEntry>),
     NoResult,
     Unavailable,
 }
 
-fn kill_and_reap_unavailable(child: &mut std::process::Child) -> FcMatchOutcome {
-    let _ = child.kill();
-    let _ = child.wait();
-    FcMatchOutcome::Unavailable
+enum ProbeStdoutRead {
+    Bytes(Vec<u8>),
+    TooLarge,
+    IoError,
 }
 
-fn query_fc_match(probe_config: &FontProbeConfig, pattern: &str) -> FcMatchOutcome {
+fn kill_and_reap_unavailable(child: &mut std::process::Child) -> FcMatchSeriesOutcome {
+    let _ = child.kill();
+    let _ = child.wait();
+    FcMatchSeriesOutcome::Unavailable
+}
+
+fn parse_fc_charset(raw: &str) -> Vec<(u32, u32)> {
+    let mut intervals = Vec::new();
+    for token in raw.split_whitespace() {
+        let parsed = if let Some((start_hex, end_hex)) = token.split_once('-') {
+            match (
+                u32::from_str_radix(start_hex, 16),
+                u32::from_str_radix(end_hex, 16),
+            ) {
+                (Ok(start), Ok(end)) if start <= end && end <= 0x10_FFFF => Some((start, end)),
+                _ => None,
+            }
+        } else {
+            u32::from_str_radix(token, 16)
+                .ok()
+                .filter(|&cp| cp <= 0x10_FFFF)
+                .map(|cp| (cp, cp))
+        };
+        if let Some(interval) = parsed {
+            intervals.push(interval);
+        }
+    }
+    normalize_intervals(&mut intervals);
+    intervals
+}
+
+fn normalize_intervals(intervals: &mut Vec<(u32, u32)>) {
+    if intervals.is_empty() {
+        return;
+    }
+    intervals.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..intervals.len() {
+        let (next_start, next_end) = intervals[read];
+        let prev_end = intervals[write].1;
+        if next_start <= prev_end.saturating_add(1) {
+            intervals[write].1 = prev_end.max(next_end);
+        } else {
+            write += 1;
+            intervals[write] = (next_start, next_end);
+        }
+    }
+    intervals.truncate(write + 1);
+}
+
+fn charset_contains(intervals: &[(u32, u32)], cp: u32) -> bool {
+    intervals
+        .binary_search_by(|&(start, end)| {
+            if cp < start {
+                std::cmp::Ordering::Greater
+            } else if cp > end {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+fn parse_fc_match_series(stdout_bytes: &[u8]) -> Vec<FontIndexEntry> {
+    let stdout = String::from_utf8_lossy(stdout_bytes);
+    let mut entries = Vec::new();
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\t');
+        let Some(families) = parts.next() else {
+            continue;
+        };
+        let Some(path_str) = parts.next() else {
+            continue;
+        };
+        let charset_str = parts.next().unwrap_or("");
+        let family = families
+            .split(',')
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+        let path = path_str.trim();
+        if path.is_empty() {
+            continue;
+        }
+        entries.push(FontIndexEntry {
+            family,
+            path: PathBuf::from(path),
+            charset: parse_fc_charset(charset_str),
+        });
+    }
+    entries
+}
+
+fn query_fc_match_series(
+    probe_config: &FontProbeConfig,
+    requested_family: &str,
+) -> FcMatchSeriesOutcome {
     let mut child = match Command::new(&probe_config.command)
-        .args(["-f", "%{family}\t%{file}\n", pattern])
+        .args([
+            "-s",
+            "-f",
+            "%{family}\t%{file}\t%{charset}\n",
+            requested_family,
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
     {
         Ok(child) => child,
-        Err(_) => return FcMatchOutcome::Unavailable,
+        Err(_) => return FcMatchSeriesOutcome::Unavailable,
     };
 
-    let Some(mut stdout) = child.stdout.take() else {
+    let Some(stdout) = child.stdout.take() else {
         return kill_and_reap_unavailable(&mut child);
     };
 
+    // 在独立线程以 8 MiB + 1 上限并发消费 stdout，防止超过管道缓冲导致死锁；
+    // 若触发超时，主线程直接返回而不阻塞 join，避免孙进程持有管道句柄拖垮事件循环。
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let res = stdout.read_to_end(&mut buf).map(|_| buf);
-        let _ = tx.send(res);
+        let mut limited = stdout.take((MAX_PROBE_STDOUT_BYTES + 1) as u64);
+        let outcome = match limited.read_to_end(&mut buf) {
+            Ok(_) if buf.len() > MAX_PROBE_STDOUT_BYTES => ProbeStdoutRead::TooLarge,
+            Ok(_) => ProbeStdoutRead::Bytes(buf),
+            Err(_) => ProbeStdoutRead::IoError,
+        };
+        let _ = tx.send(outcome);
     });
 
     let deadline = Instant::now() + probe_config.timeout;
     let remaining = deadline.saturating_duration_since(Instant::now());
     let stdout_bytes = match rx.recv_timeout(remaining) {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) | Err(_) => return kill_and_reap_unavailable(&mut child),
+        Ok(ProbeStdoutRead::Bytes(bytes)) => bytes,
+        Ok(ProbeStdoutRead::TooLarge | ProbeStdoutRead::IoError) | Err(_) => {
+            return kill_and_reap_unavailable(&mut child);
+        }
     };
 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    return FcMatchOutcome::NoResult;
+                    return FcMatchSeriesOutcome::NoResult;
                 }
                 break;
             }
@@ -812,21 +1005,11 @@ fn query_fc_match(probe_config: &FontProbeConfig, pattern: &str) -> FcMatchOutco
         }
     }
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
-    let Some(line) = stdout.lines().next() else {
-        return FcMatchOutcome::NoResult;
-    };
-    let Some((families, path_str)) = line.split_once('\t') else {
-        return FcMatchOutcome::NoResult;
-    };
-    let family = families.split(',').next().unwrap_or("").trim().to_string();
-    let path = path_str.trim();
-    if path.is_empty() {
-        return FcMatchOutcome::NoResult;
-    }
-    FcMatchOutcome::Matched {
-        family,
-        path: PathBuf::from(path),
+    let entries = parse_fc_match_series(&stdout_bytes);
+    if entries.is_empty() {
+        FcMatchSeriesOutcome::NoResult
+    } else {
+        FcMatchSeriesOutcome::Entries(entries)
     }
 }
 
@@ -1291,5 +1474,339 @@ mod tests {
         file_renderer.refresh_font_system();
         assert_eq!(file_renderer.usable_face_cache, None);
         assert!(file_renderer.has_usable_face());
+    }
+
+    fn find_test_fonts() -> ((String, PathBuf), (String, PathBuf), (String, PathBuf)) {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let mut fs = FontSystem::new_with_locale_and_db("en-US".to_string(), db);
+        let candidates: Vec<(fontdb::ID, Weight, String, PathBuf)> = fs
+            .db()
+            .faces()
+            .filter_map(|face| match &face.source {
+                fontdb::Source::File(path) => Some((
+                    face.id,
+                    Weight(face.weight.0),
+                    face.families.first()?.0.clone(),
+                    path.clone(),
+                )),
+                _ => None,
+            })
+            .collect();
+
+        let mut ascii1: Option<(String, PathBuf)> = None;
+        let mut ascii2: Option<(String, PathBuf)> = None;
+        let mut cjk: Option<(String, PathBuf)> = None;
+        for (id, weight, family, path) in candidates {
+            let Some(font) = fs.get_font(id, weight) else {
+                continue;
+            };
+            let charmap = font.as_swash().charmap();
+            let has_a = charmap.map('A') != 0 && charmap.map('g') != 0;
+            let has_zhong = charmap.map('中') != 0;
+            let has_wen = charmap.map('文') != 0;
+            if has_a && !has_zhong && !has_wen {
+                if ascii1.is_none() {
+                    ascii1 = Some((family.clone(), path.clone()));
+                } else if ascii2.is_none() && ascii1.as_ref().is_some_and(|(_, p)| p != &path) {
+                    ascii2 = Some((family.clone(), path.clone()));
+                }
+            }
+            if cjk.is_none() && has_zhong && has_wen {
+                cjk = Some((family, path));
+            }
+            if ascii1.is_some() && ascii2.is_some() && cjk.is_some() {
+                break;
+            }
+        }
+        (
+            ascii1.expect("system should have a primary ASCII font"),
+            ascii2.expect("system should have a secondary non-CJK font"),
+            cjk.expect("system should have a CJK font"),
+        )
+    }
+
+    fn find_ascii_and_cjk_fonts() -> ((String, PathBuf), (String, PathBuf)) {
+        let (ascii1, _, cjk) = find_test_fonts();
+        (ascii1, cjk)
+    }
+
+    #[test]
+    fn large_70kb_probe_output_completes_without_deadlock() {
+        let ((family, path), _) = find_ascii_and_cjk_fonts();
+        let dir = TempDirGuard::new("large-70kb");
+        let payload_file = dir.0.join("large-output.txt");
+        let mut content = format!("{family}\t{}\t20-7e\n", path.display());
+        while content.len() < 75 * 1024 {
+            content.push_str("DummyFont\t/nonexistent/dummy.ttf\t100-1ff\n");
+        }
+        fs::write(&payload_file, content).expect("write 75 KiB probe payload");
+        let probe = dir.write_executable(
+            "fc-match-75kb.sh",
+            &format!("#!/bin/sh\ncat '{}'\n", payload_file.display()),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: false,
+        });
+        let config = BarConfig::default();
+        assert!(renderer.measure_text_width("Hello", &config) > 0);
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+    }
+
+    #[test]
+    fn oversized_probe_output_is_rejected_and_falls_back() {
+        let ((family, path), _) = find_ascii_and_cjk_fonts();
+        let dir = TempDirGuard::new("oversized-8mb");
+        let payload_file = dir.0.join("oversized-output.txt");
+        let mut content = format!("{family}\t{}\t20-7e\n", path.display());
+        let line = "DummyFont\t/nonexistent/dummy.ttf\t100-1ff 200-2ff 300-3ff\n";
+        while content.len() <= 8 * 1024 * 1024 + 4096 {
+            content.push_str(line);
+        }
+        fs::write(&payload_file, content).expect("write >8 MiB probe payload");
+        let probe = dir.write_executable(
+            "fc-match-oversized.sh",
+            &format!("#!/bin/sh\ncat '{}'\n", payload_file.display()),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: false,
+        });
+        let config = BarConfig::default();
+        assert_eq!(renderer.measure_text_width("Hello", &config), 0);
+        assert_eq!(renderer.loaded_font_file_count(), 0);
+        assert!(renderer.system_fonts_loaded);
+    }
+
+    #[test]
+    fn grandchild_holding_stdout_does_not_block_timeout_return() {
+        let dir = TempDirGuard::new("grandchild-timeout");
+        let probe =
+            dir.write_executable("fc-match-grandchild.sh", "#!/bin/sh\nsleep 5 &\nexit 0\n");
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_millis(60),
+            allow_system_fallback: true,
+        });
+        let config = BarConfig::default();
+        let started = Instant::now();
+        assert!(renderer.measure_text_width("Hello", &config) > 0);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout must not block joining reader thread held open by grandchild"
+        );
+        assert!(renderer.system_fonts_loaded);
+    }
+
+    #[test]
+    fn primary_font_skips_corrupt_head_candidate_and_resolves_first_usable_family() {
+        let ((ascii_family, ascii_path), _) = find_ascii_and_cjk_fonts();
+        let dir = TempDirGuard::new("primary-skip-bad");
+        let corrupt_font = dir.0.join("corrupt.ttf");
+        fs::write(&corrupt_font, b"corrupt sfnt").expect("write corrupt font");
+
+        let payload_file = dir.0.join("series.txt");
+        fs::write(
+            &payload_file,
+            format!(
+                "CorruptHead\t{}\t20-7e\n{ascii_family},FallbackAlias\t{}\t20-7e\n",
+                corrupt_font.display(),
+                ascii_path.display()
+            ),
+        )
+        .expect("write probe series");
+
+        let probe = dir.write_executable(
+            "fc-match-series.sh",
+            &format!("#!/bin/sh\ncat '{}'\n", payload_file.display()),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: false,
+        });
+        let config = BarConfig::default();
+
+        assert!(renderer.measure_text_width("Hello", &config) > 0);
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+        assert!(!renderer.system_fonts_loaded);
+        assert_eq!(
+            renderer.resolved_families.get("monospace"),
+            Some(&Some(ascii_family))
+        );
+    }
+
+    #[test]
+    fn rendering_missing_chars_and_cjk_fallback_forks_zero_times_and_skips_bad_candidates() {
+        let ((ascii_family, ascii_path), (other_family, other_path), (cjk_family, cjk_path)) =
+            find_test_fonts();
+        let dir = TempDirGuard::new("zero-fork-fallback");
+        let corrupt_font = dir.0.join("corrupt-cjk.ttf");
+        fs::write(&corrupt_font, b"bad font bytes").expect("write corrupt font");
+        let count_file = dir.0.join("probe-calls.log");
+        let payload_file = dir.0.join("series.txt");
+
+        // 候选顺序：1) 主字体(ASCII) -> 2) 损坏 CJK 候选 -> 3) 声称覆盖 CJK 但实际缺字的正常字体 -> 4) 真实 CJK 字体
+        fs::write(
+            &payload_file,
+            format!(
+                "{ascii_family}\t{}\t20-7e\n\
+                 CorruptCJK\t{}\t4e00-9fff\n\
+                 {other_family}\t{}\t4e00-9fff\n\
+                 {cjk_family}\t{}\t4e05-4e30 4e00-4e06 4e2d\n",
+                ascii_path.display(),
+                corrupt_font.display(),
+                other_path.display(),
+                cjk_path.display(),
+            ),
+        )
+        .expect("write series payload");
+
+        let probe = dir.write_executable(
+            "fc-match-counted.sh",
+            &format!(
+                "#!/bin/sh\nprintf 'call\\n' >> '{}'\ncat '{}'\n",
+                count_file.display(),
+                payload_file.display()
+            ),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: false,
+        });
+        let config = BarConfig::default();
+
+        // 1. 首次测量触发唯一一次探针，加载主字体
+        assert!(renderer.measure_text_width("Hello", &config) > 0);
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+        let calls_after_primary = fs::read_to_string(&count_file)
+            .expect("read count log")
+            .lines()
+            .count();
+        assert_eq!(calls_after_primary, 1);
+
+        // 2. 渲染大量系统不存在的码位：零额外文件加载、零外部进程派生
+        let unmapped: String = (0xE000_u32..0xE800_u32)
+            .chain(0x10_FF00_u32..0x10_FF40_u32)
+            .filter_map(char::from_u32)
+            .collect();
+        let mut engine = BarEngine::new(config.clone());
+        let output = OutputId(1);
+        let seat = SeatId(1);
+        engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+        engine.apply_event(CompositorEvent::SeatFocusedOutput {
+            seat_id: seat,
+            output_id: output,
+        });
+        engine.apply_event(CompositorEvent::SeatFocusedView {
+            seat_id: seat,
+            title: unmapped,
+        });
+        let height = renderer.bar_height(&config);
+        let frame = engine
+            .build_frame(output, 400, height, &mut renderer)
+            .expect("frame");
+        let _ = renderer.render_argb8888(&frame, &config).expect("render");
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+        let calls_after_missing = fs::read_to_string(&count_file)
+            .expect("read count log")
+            .lines()
+            .count();
+        assert_eq!(calls_after_missing, 1);
+
+        // 3. 遇到 '中' (0x4e2d) 时在内存索引顺延跳过损坏文件与未覆盖字形文件，加载真实 CJK 字体且零进程派生
+        assert!(renderer.measure_text_width("中", &config) > 0);
+        let calls_after_cjk = fs::read_to_string(&count_file)
+            .expect("read count log")
+            .lines()
+            .count();
+        assert_eq!(calls_after_cjk, 1);
+    }
+
+    #[test]
+    fn closed_interval_lookup_and_missing_char_retry_on_new_font_load() {
+        let ((ascii_family, ascii_path), (cjk_family, cjk_path)) = find_ascii_and_cjk_fonts();
+        let dir = TempDirGuard::new("interval-and-retry");
+        let payload_file = dir.0.join("series.txt");
+
+        // CJK 字体仅声明单码位 4e2d('中') 与不相邻/相邻区间 4e03-4e05 4e00-4e02（未声明 6587 '文'）
+        fs::write(
+            &payload_file,
+            format!(
+                "{ascii_family}\t{}\t20-7e\n\
+                 {cjk_family}\t{}\t4e03-4e05 4e00-4e02 4e2d\n",
+                ascii_path.display(),
+                cjk_path.display(),
+            ),
+        )
+        .expect("write series payload");
+
+        let probe = dir.write_executable(
+            "fc-match-interval.sh",
+            &format!("#!/bin/sh\ncat '{}'\n", payload_file.display()),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: false,
+        });
+        let config = BarConfig::default();
+
+        // 先绘制 '文' (6587)：此时 CJK 字体未装载且未在索引中声明，不加载 CJK 文件
+        let height = renderer.bar_height(&config);
+        let (missing_frame, missing_pixels) =
+            render_sample_title(&mut renderer, &config, "文", 640, height);
+        assert!(missing_frame.title.is_some());
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+        assert!(renderer.missing_chars.contains(&'文'));
+
+        // 再测量闭区间边界码位 '\u{4e02}' 与单码位 '中'(4e2d)：加载 CJK 文件并清空缺失字符集
+        assert!(renderer.measure_text_width("\u{4e02}中", &config) > 0);
+        assert_eq!(renderer.loaded_font_file_count(), 2);
+        assert!(!renderer.missing_chars.contains(&'文'));
+
+        // 此前被记为缺失的 '文' 现应通过新装载字体真实渲染（像素不同于此前的缺失状态）
+        let (covered_frame, covered_pixels) =
+            render_sample_title(&mut renderer, &config, "文", 640, height);
+        assert!(covered_frame.title.is_some());
+        assert_ne!(missing_pixels, covered_pixels);
+    }
+
+    fn render_sample_title(
+        renderer: &mut BarRenderer,
+        config: &BarConfig,
+        title: &str,
+        width: u32,
+        height: u32,
+    ) -> (BarFrame, Vec<u8>) {
+        let mut engine = BarEngine::new(config.clone());
+        let output = OutputId(1);
+        let seat = SeatId(1);
+        engine.apply_event(CompositorEvent::OutputAdded { output_id: output });
+        engine.apply_event(CompositorEvent::SeatFocusedOutput {
+            seat_id: seat,
+            output_id: output,
+        });
+        engine.apply_event(CompositorEvent::SeatFocusedView {
+            seat_id: seat,
+            title: title.to_string(),
+        });
+        let frame = engine
+            .build_frame(output, width, height, renderer)
+            .expect("frame should build");
+        let pixels = renderer
+            .render_argb8888(&frame, config)
+            .expect("render should succeed");
+        (frame, pixels)
     }
 }
