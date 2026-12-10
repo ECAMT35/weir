@@ -12,7 +12,7 @@ use crate::error::WeirError;
 use crate::model::{
     ActionSpec, BarConfig, BarMargin, BarPosition, Color, ExecCommand, HexColorError,
     PointerBinding, PointerConfig, SectionStyle, SectionsConfig, StatusEofPolicy, StylePair,
-    ThemeConfig, ZoneBindings,
+    ThemeConfig, ZoneBindings, find_known_pointer_placeholder,
 };
 
 const CONFIG_DIR_NAME: &str = "weir";
@@ -461,6 +461,12 @@ fn validate_exec_command(field: &str, input: RawCommandInput) -> Result<ExecComm
             if cmd.trim().is_empty() {
                 return Err(WeirError::ConfigValidation(format!(
                     "{field}.exec 命令字符串不能为空"
+                )));
+            }
+            if let Some(placeholder) = find_known_pointer_placeholder(&cmd) {
+                let key = placeholder.as_str();
+                return Err(WeirError::ConfigValidation(format!(
+                    "{field}.exec 字符串形式禁止包含占位符 {{{key}}}，请改用数组形式以防命令注入（例如 [\"cmd\", \"{{{key}}}\"] 或 [\"sh\", \"-c\", \"... \\\"$1\\\"\", \"_\", \"{{{key}}}\"]）"
                 )));
             }
             Ok(ExecCommand::Shell(cmd))

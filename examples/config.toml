@@ -112,6 +112,9 @@ bg = "#222222"
 #   { river = "..." }          -> 通过 zriver_control_v1 直连执行（支持字符串或字符串数组）
 #   { exec = "..." }           -> 异步派生外部命令（字符串走 sh -c，数组直接执行）
 # 可用占位符：{tag} {tag_mask} {tag_label} {output} {output_id} {seat_id} {layout} {mode} {title} {status} {button}
+# 使用边界：占位符仅允许用于 river 与数组形式 exec = [...]，字符串形式 exec = "..." 禁止包含已知占位符以防命令注入（如 awk '{print $1}' 等非占位符大括号可正常使用）。
+# 若需配合管道使用占位符，请使用数组位置参数传参，例如：
+#   right = { exec = ["sh", "-c", "printf '%s' \"$1\" | wl-copy", "_", "{title}"] }
 #
 # [pointer.tags]
 # left = { river = ["set-focused-tags", "{tag_mask}"] }
@@ -129,6 +132,7 @@ bg = "#222222"
 #
 # [pointer.title]
 # left = { river = ["zoom"] }
+# right = { exec = ["sh", "-c", "printf '%s' \"$1\" | wl-copy", "_", "{title}"] }
 #
 # [pointer.status]
 # middle = { exec = ["foot"] }

@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{
     ActionSpec, BarConfig, BarFrame, BarHitTarget, CompositorEvent, ExecCommand, LayoutSection,
-    ModeSection, OutputId, PointerAction, PointerBinding, PointerButton, Rect, RiverCommand,
-    SeatId, StatusEofPolicy, StatusSection, TagMask, TagNumber, TagSlot, TagVisualState,
-    TitleSection,
+    ModeSection, OutputId, PointerAction, PointerBinding, PointerButton, PointerPlaceholder, Rect,
+    RiverCommand, SeatId, StatusEofPolicy, StatusSection, TagMask, TagNumber, TagSlot,
+    TagVisualState, TitleSection, expand_pointer_placeholders,
 };
 use crate::status_markup::scan_status_segments;
 
@@ -496,15 +496,16 @@ impl BarEngine {
             ActionSpec::River(args) => PointerAction::River(vec![RiverCommand {
                 args: args
                     .iter()
-                    .map(|arg| expand_placeholders(arg, &ctx))
+                    .map(|arg| expand_pointer_placeholders(arg, |p| ctx.resolve(p)))
                     .collect(),
             }]),
+            // 纵深防御：Shell 字符串动作绝不展开任何占位符，防止绕过配置校验时发生命令注入
             ActionSpec::Exec(ExecCommand::Shell(cmd)) => {
-                PointerAction::Exec(ExecCommand::Shell(expand_placeholders(cmd, &ctx)))
+                PointerAction::Exec(ExecCommand::Shell(cmd.clone()))
             }
             ActionSpec::Exec(ExecCommand::Argv(args)) => PointerAction::Exec(ExecCommand::Argv(
                 args.iter()
-                    .map(|arg| expand_placeholders(arg, &ctx))
+                    .map(|arg| expand_pointer_placeholders(arg, |p| ctx.resolve(p)))
                     .collect(),
             )),
         }
@@ -571,52 +572,21 @@ struct PlaceholderContext<'a> {
 }
 
 impl PlaceholderContext<'_> {
-    fn resolve(&self, key: &str) -> Option<&str> {
-        match key {
-            "tag" => Some(self.tag),
-            "tag_mask" => Some(self.tag_mask),
-            "tag_label" => Some(self.tag_label),
-            "output" => Some(self.output),
-            "output_id" => Some(self.output_id),
-            "seat_id" => Some(self.seat_id),
-            "layout" => Some(self.layout),
-            "mode" => Some(self.mode),
-            "title" => Some(self.title),
-            "status" => Some(self.status),
-            "button" => Some(self.button),
-            _ => None,
+    fn resolve(&self, placeholder: PointerPlaceholder) -> &str {
+        match placeholder {
+            PointerPlaceholder::Tag => self.tag,
+            PointerPlaceholder::TagMask => self.tag_mask,
+            PointerPlaceholder::TagLabel => self.tag_label,
+            PointerPlaceholder::Output => self.output,
+            PointerPlaceholder::OutputId => self.output_id,
+            PointerPlaceholder::SeatId => self.seat_id,
+            PointerPlaceholder::Layout => self.layout,
+            PointerPlaceholder::Mode => self.mode,
+            PointerPlaceholder::Title => self.title,
+            PointerPlaceholder::Status => self.status,
+            PointerPlaceholder::Button => self.button,
         }
     }
-}
-
-/// 单遍替换已知 `{placeholder}` 占位符；未知 `{...}` 原样保留，且不对替换值二次展开。
-fn expand_placeholders(template: &str, ctx: &PlaceholderContext<'_>) -> String {
-    if !template.contains('{') {
-        return template.to_string();
-    }
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open.find('}') {
-            let key = &after_open[..close];
-            if let Some(value) = ctx.resolve(key) {
-                out.push_str(value);
-            } else {
-                out.push('{');
-                out.push_str(key);
-                out.push('}');
-            }
-            rest = &after_open[close + 1..];
-        } else {
-            out.push('{');
-            out.push_str(after_open);
-            rest = "";
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 fn set_focused_tags_command(tag: TagNumber) -> RiverCommand {

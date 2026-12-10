@@ -616,3 +616,93 @@ fn parses_and_validates_layout_and_mode_aliases() {
         Err(WeirError::ConfigValidation(_))
     ));
 }
+
+#[test]
+fn rejects_known_placeholders_in_string_exec_and_allows_safe_braces_or_argv() {
+    let known_placeholders = [
+        "tag",
+        "tag_mask",
+        "tag_label",
+        "output",
+        "output_id",
+        "seat_id",
+        "layout",
+        "mode",
+        "title",
+        "status",
+        "button",
+    ];
+
+    for key in known_placeholders {
+        let toml = format!("[pointer.title]\nleft = {{ exec = \"notify-send '{{{key}}}'\" }}\n");
+        let err = parse_config_str(&toml)
+            .expect_err(&format!("string exec with {{{key}}} must be rejected"));
+        let WeirError::ConfigValidation(msg) = err else {
+            panic!("expected ConfigValidation for {{{key}}}, got {err:?}");
+        };
+        assert!(
+            msg.contains("数组"),
+            "error message for {{{key}}} should guide user to array form: {msg}"
+        );
+    }
+
+    // 合法的无占位符 shell 命令（含 awk 大括号、未知大括号、双层大括号）必须通过
+    let safe_shell_toml = r##"
+[pointer.status]
+left = { exec = "ps -eo comm | awk '{print $1}' | head -n 1" }
+middle = { exec = "echo {unknown_brace}" }
+right = { exec = "echo {{title}}" }
+scroll_up = { exec = "echo '{unclosed {title}'" }
+"##;
+    let safe_cfg = parse_config_str(safe_shell_toml).expect("safe shell braces should pass");
+    assert_eq!(
+        safe_cfg.pointer.status.left,
+        PointerBinding::Custom(ActionSpec::Exec(ExecCommand::Shell(
+            "ps -eo comm | awk '{print $1}' | head -n 1".to_string()
+        )))
+    );
+
+    // 数组形式允许占位符（包括通过 sh -c 位置参数安全传参）
+    let argv_toml = r##"
+[pointer.title]
+left = { exec = ["notify-send", "{title}"] }
+right = { exec = ["sh", "-c", "printf '%s' \"$1\" | wl-copy", "_", "{title}"] }
+"##;
+    let argv_cfg = parse_config_str(argv_toml).expect("argv exec with placeholders should pass");
+    assert_eq!(
+        argv_cfg.pointer.title.right,
+        PointerBinding::Custom(ActionSpec::Exec(ExecCommand::Argv(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf '%s' \"$1\" | wl-copy".to_string(),
+            "_".to_string(),
+            "{title}".to_string(),
+        ])))
+    );
+
+    // --check-config 也必须在无 Wayland 环境下拒绝字符串 exec 中的已知占位符
+    let bin = env!("CARGO_BIN_EXE_weir");
+    let tmp = make_temp_dir("check-config-exec-placeholder");
+    let bad_cfg = tmp.join("bad-exec.toml");
+    fs::write(
+        &bad_cfg,
+        "[pointer.status]\nleft = { exec = \"notify-send {status}\" }\n",
+    )
+    .expect("write bad exec cfg");
+
+    let out = std::process::Command::new(bin)
+        .env_remove("WAYLAND_DISPLAY")
+        .arg("--check-config")
+        .arg("--config")
+        .arg(&bad_cfg)
+        .output()
+        .expect("run weir --check-config");
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("{status}") && stderr.contains("数组"),
+        "expected placeholder rejection diagnostic in stderr, got: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

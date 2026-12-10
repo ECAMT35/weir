@@ -673,6 +673,127 @@ impl PointerConfig {
     }
 }
 
+/// 指针动作模板支持的已知占位符类型（配置校验与动作展开共享单一来源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PointerPlaceholder {
+    Tag,
+    TagMask,
+    TagLabel,
+    Output,
+    OutputId,
+    SeatId,
+    Layout,
+    Mode,
+    Title,
+    Status,
+    Button,
+}
+
+impl PointerPlaceholder {
+    /// 根据 `{key}` 括号内的键名解析对应的已知占位符。
+    #[must_use]
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "tag" => Some(Self::Tag),
+            "tag_mask" => Some(Self::TagMask),
+            "tag_label" => Some(Self::TagLabel),
+            "output" => Some(Self::Output),
+            "output_id" => Some(Self::OutputId),
+            "seat_id" => Some(Self::SeatId),
+            "layout" => Some(Self::Layout),
+            "mode" => Some(Self::Mode),
+            "title" => Some(Self::Title),
+            "status" => Some(Self::Status),
+            "button" => Some(Self::Button),
+            _ => None,
+        }
+    }
+
+    /// 返回占位符不含大括号的键名字符串。
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tag => "tag",
+            Self::TagMask => "tag_mask",
+            Self::TagLabel => "tag_label",
+            Self::Output => "output",
+            Self::OutputId => "output_id",
+            Self::SeatId => "seat_id",
+            Self::Layout => "layout",
+            Self::Mode => "mode",
+            Self::Title => "title",
+            Self::Status => "status",
+            Self::Button => "button",
+        }
+    }
+}
+
+/// 指针模板单遍扫描产出的语义片段。
+enum PointerTemplatePart<'a> {
+    Literal(&'a str),
+    Placeholder(PointerPlaceholder),
+}
+
+/// 对指针命令模板执行单遍 `{key}` 扫描，按出现顺序回调字面片段与已知占位符。
+fn visit_pointer_template<'a>(template: &'a str, mut on_part: impl FnMut(PointerTemplatePart<'a>)) {
+    if !template.contains('{') {
+        on_part(PointerTemplatePart::Literal(template));
+        return;
+    }
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            on_part(PointerTemplatePart::Literal(&rest[..open]));
+        }
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some(placeholder) = PointerPlaceholder::from_key(key) {
+                on_part(PointerTemplatePart::Placeholder(placeholder));
+            } else {
+                on_part(PointerTemplatePart::Literal(
+                    &rest[open..open + 1 + close + 1],
+                ));
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            on_part(PointerTemplatePart::Literal(&rest[open..]));
+            rest = "";
+        }
+    }
+    if !rest.is_empty() {
+        on_part(PointerTemplatePart::Literal(rest));
+    }
+}
+
+/// 返回模板中出现的首个已知占位符；未知 `{...}` 与普通大括号片段不视为已知占位符。
+#[must_use]
+pub(crate) fn find_known_pointer_placeholder(template: &str) -> Option<PointerPlaceholder> {
+    let mut found = None;
+    visit_pointer_template(template, |part| {
+        if found.is_none()
+            && let PointerTemplatePart::Placeholder(placeholder) = part
+        {
+            found = Some(placeholder);
+        }
+    });
+    found
+}
+
+/// 单遍替换已知 `{placeholder}` 占位符；未知 `{...}` 原样保留，且不对替换值二次展开。
+#[must_use]
+pub(crate) fn expand_pointer_placeholders<'a>(
+    template: &str,
+    mut resolve: impl FnMut(PointerPlaceholder) -> &'a str,
+) -> String {
+    let mut out = String::with_capacity(template.len());
+    visit_pointer_template(template, |part| match part {
+        PointerTemplatePart::Literal(literal) => out.push_str(literal),
+        PointerTemplatePart::Placeholder(placeholder) => out.push_str(resolve(placeholder)),
+    });
+    out
+}
+
 /// `Weir` 运行时配置。
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarConfig {

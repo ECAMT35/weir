@@ -1315,7 +1315,8 @@ right = { river = ["enter-mode", "normal"] }
 left = { exec = ["echo-title", "{title}", "{unknown_brace}"] }
 
 [pointer.status]
-left = { exec = "notify-send '{status}' '{output}'" }
+left = { exec = "awk '{print $1}'" }
+right = { exec = ["sh", "-c", "notify-send \"$1\" \"$2\"", "_", "{status}", "{output}"] }
 scroll_down = { river = ["spawn", "foot"] }
 "##;
 
@@ -1436,8 +1437,19 @@ scroll_down = { river = ["spawn", "foot"] }
     assert_eq!(
         engine.handle_pointer(&frame, seat, status_bounds.x + 1, 5, PointerButton::Left),
         Some(PointerAction::Exec(ExecCommand::Shell(
-            "notify-send 'VOL 80%' 'DP-3'".into(),
+            "awk '{print $1}'".into(),
         )))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, status_bounds.x + 1, 5, PointerButton::Right),
+        Some(PointerAction::Exec(ExecCommand::Argv(vec![
+            "sh".into(),
+            "-c".into(),
+            "notify-send \"$1\" \"$2\"".into(),
+            "_".into(),
+            "VOL 80%".into(),
+            "DP-3".into(),
+        ])))
     );
     assert_eq!(
         engine.handle_pointer(
@@ -1535,5 +1547,68 @@ fn maps_layout_and_mode_aliases_hides_empty_and_keeps_raw_placeholders() {
     assert_eq!(
         pass_frame.mode.as_ref().map(|sec| sec.text.as_str()),
         Some("[P]")
+    );
+}
+
+#[test]
+fn preserves_shell_injection_payloads_verbatim_in_argv_and_never_expands_shell_exec() {
+    let toml = r##"
+[pointer.title]
+left = { exec = ["notify-send", "{title}"] }
+
+[pointer.status]
+left = { exec = ["sh", "-c", "printf '%s' \"$1\" | wl-copy", "_", "{status}"] }
+"##;
+    let mut cfg = parse_config_str(toml).expect("valid argv pointer config");
+    // 绕过配置解析直接构造 ExecCommand::Shell，验证引擎执行侧纵深防御不展开占位符
+    cfg.pointer.title.right = PointerBinding::Custom(ActionSpec::Exec(ExecCommand::Shell(
+        "notify-send '{title}' '{status}'".to_string(),
+    )));
+
+    let mut engine = BarEngine::new(cfg);
+    let out = OutputId(1);
+    let seat = SeatId(1);
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: out });
+    engine.apply_event(CompositorEvent::SeatAdded { seat_id: seat });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: out,
+    });
+    engine.apply_event(CompositorEvent::SeatFocusedView {
+        seat_id: seat,
+        title: "$(touch /tmp/pwned)".into(),
+    });
+    engine.update_status_line("'; touch /tmp/pwned; #");
+
+    let frame = engine
+        .build_frame(out, 640, 24, &mut measurer)
+        .expect("frame should build");
+    let title_bounds = frame.title.as_ref().expect("title bounds").bounds;
+    let status_bounds = frame.status.as_ref().expect("status bounds").bounds;
+
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, title_bounds.x + 1, 5, PointerButton::Left),
+        Some(PointerAction::Exec(ExecCommand::Argv(vec![
+            "notify-send".into(),
+            "$(touch /tmp/pwned)".into(),
+        ])))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, status_bounds.x + 1, 5, PointerButton::Left),
+        Some(PointerAction::Exec(ExecCommand::Argv(vec![
+            "sh".into(),
+            "-c".into(),
+            "printf '%s' \"$1\" | wl-copy".into(),
+            "_".into(),
+            "'; touch /tmp/pwned; #".into(),
+        ])))
+    );
+    assert_eq!(
+        engine.handle_pointer(&frame, seat, title_bounds.x + 1, 5, PointerButton::Right),
+        Some(PointerAction::Exec(ExecCommand::Shell(
+            "notify-send '{title}' '{status}'".into(),
+        )))
     );
 }
