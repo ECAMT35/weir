@@ -8,6 +8,7 @@ position = "top"
 # height = 28
 
 # 可选：指定主字体族（支持 Nerd Fonts 图标）；省略时使用系统默认 monospace 字体
+# 说明：SIGHUP 热重载切换 font_family（含切回默认）时会同步重建一次字体索引，未变更则直接复用现有索引
 # font_family = "JetBrainsMono Nerd Font"
 font_size = 14.0
 vertical_padding = 1

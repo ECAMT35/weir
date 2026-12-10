@@ -959,3 +959,24 @@ fn loads_primary_font_lazily_on_ascii_and_defers_cjk_fallback_until_needed() {
         argb_le_bytes(config.theme.bar_bg),
     ));
 }
+
+#[test]
+fn warm_font_index_preloads_primary_font_idempotently_before_render() {
+    use weir::engine::TextMeasurer;
+
+    let config = BarConfig::default();
+    let mut renderer = BarRenderer::new();
+    assert_eq!(renderer.loaded_font_file_count(), 0);
+
+    renderer.warm_font_index(&config);
+    let warmed_count = renderer.loaded_font_file_count();
+    assert!(
+        warmed_count <= 1,
+        "expected at most 1 primary font file after warmup, got {warmed_count}"
+    );
+    assert!(renderer.measure_text_width("Hello", &config) > 0);
+    assert_eq!(renderer.loaded_font_file_count(), warmed_count);
+
+    renderer.warm_font_index(&config);
+    assert_eq!(renderer.loaded_font_file_count(), warmed_count);
+}

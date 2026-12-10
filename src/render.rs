@@ -356,7 +356,7 @@ impl BarRenderer {
     }
 
     /// 按配置目标字体族一次性预热内存字体索引并装载首个可用主字体（幂等）。
-    pub(crate) fn warm_font_index(&mut self, config: &BarConfig) {
+    pub fn warm_font_index(&mut self, config: &BarConfig) {
         if self.system_fonts_loaded {
             return;
         }
@@ -1812,6 +1812,204 @@ mod tests {
             render_sample_title(&mut renderer, &config, "文", 640, height);
         assert!(covered_frame.title.is_some());
         assert_ne!(missing_pixels, covered_pixels);
+    }
+
+    #[test]
+    fn warm_font_index_is_idempotent_when_family_unchanged_or_in_system_fallback() {
+        let ((ascii_family, ascii_path), _) = find_ascii_and_cjk_fonts();
+        let dir = TempDirGuard::new("warm-idempotent");
+        let count_file = dir.0.join("probe-calls.log");
+        let payload_file = dir.0.join("series.txt");
+        fs::write(
+            &payload_file,
+            format!("{ascii_family}\t{}\t20-7e\n", ascii_path.display()),
+        )
+        .expect("write probe payload");
+
+        let probe = dir.write_executable(
+            "fc-match-counted.sh",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$4\" >> '{}'\ncat '{}'\n",
+                count_file.display(),
+                payload_file.display()
+            ),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: true,
+        });
+        let config = BarConfig::default();
+
+        renderer.warm_font_index(&config);
+        assert_eq!(renderer.active_index_family.as_deref(), Some("monospace"));
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("read count log")
+                .lines()
+                .count(),
+            1
+        );
+
+        // 触发一次字符测量与缺失/失败状态写入，验证幂等跳过不会误清缓存
+        assert!(renderer.measure_text_width("A文", &config) > 0);
+        assert!(renderer.covered_chars.contains(&'A'));
+        assert!(renderer.missing_chars.contains(&'文'));
+        renderer
+            .failed_font_files
+            .insert(PathBuf::from("/tmp/fake.ttf"));
+
+        // 相同默认族（None 与仅空白字符串 / 显式 "monospace"）均应直接幂等跳过
+        renderer.warm_font_index(&config);
+        let whitespace_config = BarConfig {
+            font_family: Some("  ".to_string()),
+            ..BarConfig::default()
+        };
+        renderer.warm_font_index(&whitespace_config);
+        let explicit_mono_config = BarConfig {
+            font_family: Some("monospace".to_string()),
+            ..BarConfig::default()
+        };
+        renderer.warm_font_index(&explicit_mono_config);
+
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("read count log")
+                .lines()
+                .count(),
+            1
+        );
+        assert!(renderer.covered_chars.contains(&'A'));
+        assert!(renderer.missing_chars.contains(&'文'));
+        assert!(
+            renderer
+                .failed_font_files
+                .contains(Path::new("/tmp/fake.ttf"))
+        );
+
+        // 进入全系统回退模式后，即便传入新字体族也应直接返回且不再派生探针
+        renderer.fallback_to_system_fonts();
+        assert!(renderer.system_fonts_loaded);
+        let other_config = BarConfig {
+            font_family: Some("OtherFamily".to_string()),
+            ..BarConfig::default()
+        };
+        renderer.warm_font_index(&other_config);
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("read count log")
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn warm_font_index_reloads_from_custom_to_monospace_even_when_target_already_in_db() {
+        let ((ascii1_family, ascii1_path), (ascii2_family, ascii2_path), _) = find_test_fonts();
+        let dir = TempDirGuard::new("reload-to-monospace");
+        let count_file = dir.0.join("probe-calls.log");
+        let custom_payload = dir.0.join("custom.txt");
+        let mono_payload = dir.0.join("mono.txt");
+        let missing_font = dir.0.join("missing.ttf");
+
+        fs::write(
+            &custom_payload,
+            format!(
+                "{ascii1_family}\t{}\t20-7e\n\
+                 MissingFallback\t{}\t10ff00\n",
+                ascii1_path.display(),
+                missing_font.display(),
+            ),
+        )
+        .expect("write custom payload");
+        fs::write(
+            &mono_payload,
+            format!("{ascii2_family}\t{}\t20-7e\n", ascii2_path.display()),
+        )
+        .expect("write mono payload");
+
+        let probe = dir.write_executable(
+            "fc-match-switch.sh",
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$4\" >> '{}'\n\
+                 if [ \"$4\" = \"CustomAlias\" ]; then\n\
+                     cat '{}'\n\
+                 else\n\
+                     cat '{}'\n\
+                 fi\n",
+                count_file.display(),
+                custom_payload.display(),
+                mono_payload.display(),
+            ),
+        );
+
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: false,
+        });
+
+        let custom_config = BarConfig {
+            font_family: Some("CustomAlias".to_string()),
+            ..BarConfig::default()
+        };
+        renderer.warm_font_index(&custom_config);
+        assert_eq!(renderer.active_index_family.as_deref(), Some("CustomAlias"));
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+
+        // 预加载目标等宽字体文件到字体库（模拟作为回退字体已被加载），并记录缺失/失败状态
+        assert!(renderer.load_font_file_once(&ascii2_path));
+        renderer.refresh_font_system();
+        assert_eq!(renderer.loaded_font_file_count(), 2);
+        let _ = renderer.measure_text_width("\u{10ff00}", &custom_config);
+        assert!(renderer.missing_chars.contains(&'\u{10ff00}'));
+        assert!(renderer.failed_font_files.contains(&missing_font));
+
+        // 切回默认 monospace：目标文件 ascii2_path 已在字体库中，仍须更新等宽映射与字体系统
+        let default_config = BarConfig::default();
+        renderer.warm_font_index(&default_config);
+
+        assert_eq!(renderer.active_index_family.as_deref(), Some("monospace"));
+        assert_eq!(renderer.loaded_font_file_count(), 2);
+        assert!(renderer.missing_chars.is_empty());
+        assert!(renderer.covered_chars.is_empty());
+        assert!(renderer.failed_font_files.is_empty());
+        assert_eq!(
+            renderer.resolved_families.get("monospace"),
+            Some(&Some(ascii2_family))
+        );
+
+        // 验证 Family::Monospace 实际解析到的字体文件已切换为 ascii2_path
+        let shaped = renderer
+            .shape_single_line("Ag", &default_config, 20.0, None)
+            .expect("shape under reloaded monospace");
+        let first_font_id = shaped
+            .layout_runs()
+            .flat_map(|run| run.glyphs.iter())
+            .next()
+            .expect("shaped glyph")
+            .font_id;
+        let face_source = &renderer
+            .font_system
+            .db()
+            .face(first_font_id)
+            .expect("face in db")
+            .source;
+        match face_source {
+            fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => {
+                assert_eq!(path, &ascii2_path);
+            }
+            other => panic!("expected file-backed font face for {ascii2_path:?}, got {other:?}"),
+        }
+
+        let probe_calls = fs::read_to_string(&count_file).expect("read count log");
+        assert_eq!(
+            probe_calls.lines().collect::<Vec<_>>(),
+            vec!["CustomAlias", "monospace"]
+        );
     }
 
     fn render_sample_title(

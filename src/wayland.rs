@@ -122,6 +122,9 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         })
         .map_err(|err| WeirError::Wayland(format!("挂载 SIGHUP/SIGCHLD 事件源失败: {err}")))?;
 
+    let mut renderer = BarRenderer::new();
+    renderer.warm_font_index(&config);
+
     let mut engine = BarEngine::new(config);
     engine.set_output_override(options.outputs);
 
@@ -141,7 +144,7 @@ pub(crate) fn run_with_options(options: RunOptions) -> Result<(), WeirError> {
         config_path: options.config,
         cli_fifo: options.fifo,
         engine,
-        renderer: BarRenderer::new(),
+        renderer,
         status_input: StatusInputController::new(event_loop.handle()),
         process_reaper: ProcessReaper::new(),
         bars: HashMap::new(),
@@ -653,7 +656,11 @@ impl WeirApp {
     }
 
     fn reload_config(&mut self) {
-        if let Err(err) = reload_engine_config(&mut self.engine, self.config_path.as_deref()) {
+        if let Err(err) = reload_runtime_config(
+            &mut self.engine,
+            &mut self.renderer,
+            self.config_path.as_deref(),
+        ) {
             error!("SIGHUP 重载配置失败，保留旧配置继续运行: {err}");
             return;
         }
@@ -825,6 +832,17 @@ pub(crate) fn reload_engine_config(
 ) -> Result<(), WeirError> {
     let new_config = config::load_config(config_path)?;
     engine.update_config(new_config);
+    Ok(())
+}
+
+/// 热重载配置并在字体族变更时同步重建渲染器字体索引。
+pub(crate) fn reload_runtime_config(
+    engine: &mut BarEngine,
+    renderer: &mut BarRenderer,
+    config_path: Option<&Path>,
+) -> Result<(), WeirError> {
+    reload_engine_config(engine, config_path)?;
+    renderer.warm_font_index(engine.config());
     Ok(())
 }
 
@@ -1383,10 +1401,140 @@ delegate_dispatch2!(WeirApp);
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use cosmic_text::fontdb;
 
     use super::*;
     use crate::model::BarPosition;
+    use crate::render::FontProbeConfig;
+
+    #[test]
+    fn reload_runtime_config_rebuilds_font_index_on_family_change_even_with_explicit_height() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let mut font_paths: Vec<(String, PathBuf)> = Vec::new();
+        for face in db.faces() {
+            if let fontdb::Source::File(path) = &face.source
+                && let Some((family, _)) = face.families.first()
+                && !font_paths.iter().any(|(_, p)| p == path)
+            {
+                font_paths.push((family.clone(), path.clone()));
+                if font_paths.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(font_paths.len(), 2, "expected at least 2 system font files");
+        let ((family_a, path_a), (family_b, path_b)) = (&font_paths[0], &font_paths[1]);
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "weir-reload-font-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let config_path = dir.join("config.toml");
+        let count_file = dir.join("probe-calls.log");
+        let payload_a = dir.join("a.txt");
+        let payload_b = dir.join("b.txt");
+        fs::write(
+            &payload_a,
+            format!("{family_a}\t{}\t20-7e\n", path_a.display()),
+        )
+        .expect("write payload a");
+        fs::write(
+            &payload_b,
+            format!("{family_b}\t{}\t20-7e\n", path_b.display()),
+        )
+        .expect("write payload b");
+
+        let probe = dir.join("fc-match-reload.sh");
+        fs::write(
+            &probe,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$4\" >> '{}'\n\
+                 if [ \"$4\" = \"FontA\" ]; then\n\
+                     cat '{}'\n\
+                 else\n\
+                     cat '{}'\n\
+                 fi\n",
+                count_file.display(),
+                payload_a.display(),
+                payload_b.display(),
+            ),
+        )
+        .expect("write probe script");
+        let mut perms = fs::metadata(&probe).expect("probe metadata").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&probe, perms).expect("chmod probe");
+
+        fs::write(&config_path, "height = 32\nfont_family = \"FontA\"\n").expect("write initial");
+        let initial = config::load_config(Some(&config_path)).expect("load initial");
+        let mut renderer = BarRenderer::with_probe_config(FontProbeConfig {
+            command: probe,
+            timeout: Duration::from_secs(2),
+            allow_system_fallback: false,
+        });
+        renderer.warm_font_index(&initial);
+        let mut engine = BarEngine::new(initial);
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+
+        // 1. 仅变更位置、font_family 未变且显式指定 height：幂等跳过，不触发探针
+        fs::write(
+            &config_path,
+            "position = \"bottom\"\nheight = 32\nfont_family = \"FontA\"\n",
+        )
+        .expect("write same-family update");
+        reload_runtime_config(&mut engine, &mut renderer, Some(&config_path))
+            .expect("same-family reload should succeed");
+        assert_eq!(renderer.bar_height(engine.config()), 32);
+        assert_eq!(renderer.loaded_font_file_count(), 1);
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("read log")
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["FontA"]
+        );
+
+        // 2. 切换 font_family 且仍显式指定 height：即使 bar_height 不排版文本，重载时也应同步重建索引
+        fs::write(
+            &config_path,
+            "position = \"bottom\"\nheight = 32\nfont_family = \"FontB\"\n",
+        )
+        .expect("write switched-family update");
+        reload_runtime_config(&mut engine, &mut renderer, Some(&config_path))
+            .expect("switched-family reload should succeed");
+        assert_eq!(renderer.bar_height(engine.config()), 32);
+        assert_eq!(renderer.loaded_font_file_count(), 2);
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("read log")
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["FontA", "FontB"]
+        );
+
+        // 3. 非法配置应保留旧配置且不触发索引重建
+        fs::write(&config_path, "height = 0\nfont_family = \"FontC\"\n").expect("write invalid");
+        assert!(reload_runtime_config(&mut engine, &mut renderer, Some(&config_path)).is_err());
+        assert_eq!(engine.config().font_family.as_deref(), Some("FontB"));
+        assert_eq!(
+            fs::read_to_string(&count_file)
+                .expect("read log")
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["FontA", "FontB"]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reload_engine_config_updates_valid_and_preserves_old_on_invalid() {
