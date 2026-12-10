@@ -356,7 +356,7 @@ impl BarRenderer {
     }
 
     /// 按配置目标字体族一次性预热内存字体索引并装载首个可用主字体（幂等）。
-    pub fn warm_font_index(&mut self, config: &BarConfig) {
+    pub(crate) fn warm_font_index(&mut self, config: &BarConfig) {
         if self.system_fonts_loaded {
             return;
         }
@@ -388,17 +388,10 @@ impl BarRenderer {
 
         let mut primary_resolved = false;
         for entry in &entries {
-            if self.failed_font_files.contains(&entry.path) {
-                continue;
-            }
-            let already_loaded = self.loaded_font_files.contains(&entry.path);
-            let mut db_changed = if already_loaded {
-                false
-            } else if self.load_font_file_once(&entry.path) {
-                true
-            } else {
-                self.failed_font_files.insert(entry.path.clone());
-                continue;
+            let mut db_changed = match self.ensure_candidate_loaded(&entry.path) {
+                CandidateLoad::AlreadyLoaded => false,
+                CandidateLoad::NewlyLoaded => true,
+                CandidateLoad::Failed => continue,
             };
 
             if self.has_usable_face() {
@@ -466,31 +459,41 @@ impl BarRenderer {
         }
     }
 
+    /// 尝试按需装载候选字体文件，并在失败时记入失败集合以免后续重复尝试。
+    fn ensure_candidate_loaded(&mut self, path: &Path) -> CandidateLoad {
+        if self.failed_font_files.contains(path) {
+            return CandidateLoad::Failed;
+        }
+        if self.loaded_font_files.contains(path) {
+            return CandidateLoad::AlreadyLoaded;
+        }
+        if self.load_font_file_once(path) {
+            CandidateLoad::NewlyLoaded
+        } else {
+            self.failed_font_files.insert(path.to_path_buf());
+            CandidateLoad::Failed
+        }
+    }
+
     /// 在纯内存区间索引中按优先级顺序尝试加载覆盖目标字符的首个有效候选字体文件。
     fn try_load_fallback_for_char(&mut self, ch: char, db_changed: &mut bool) -> bool {
         let cp = ch as u32;
-        for idx in 0..self.font_index.len() {
-            let path = {
-                let entry = &self.font_index[idx];
-                if self.failed_font_files.contains(&entry.path)
-                    || self.loaded_font_files.contains(&entry.path)
-                    || !charset_contains(&entry.charset, cp)
-                {
-                    continue;
-                }
-                entry.path.clone()
-            };
-
-            if self.load_font_file_once(&path) {
+        let entries = std::mem::take(&mut self.font_index);
+        let mut covered = false;
+        for entry in &entries {
+            if !entry.covers(cp) {
+                continue;
+            }
+            if let CandidateLoad::NewlyLoaded = self.ensure_candidate_loaded(&entry.path) {
                 *db_changed = true;
                 if self.loaded_face_has_char(ch) {
-                    return true;
+                    covered = true;
+                    break;
                 }
-            } else {
-                self.failed_font_files.insert(path);
             }
         }
-        false
+        self.font_index = entries;
+        covered
     }
 
     fn loaded_face_has_char(&mut self, ch: char) -> bool {
@@ -782,13 +785,16 @@ struct ClipBounds {
     max_y: i32,
 }
 
-fn requested_font_family(config: &BarConfig) -> &str {
+fn explicit_font_family(config: &BarConfig) -> Option<&str> {
     config
         .font_family
         .as_deref()
         .map(str::trim)
         .filter(|family| !family.is_empty())
-        .unwrap_or("monospace")
+}
+
+fn requested_font_family(config: &BarConfig) -> &str {
+    explicit_font_family(config).unwrap_or("monospace")
 }
 
 fn build_attrs<'a>(
@@ -796,15 +802,15 @@ fn build_attrs<'a>(
     resolved_families: &'a HashMap<String, Option<String>>,
 ) -> Attrs<'a> {
     let base = Attrs::new();
-    match config.font_family.as_deref().map(str::trim) {
-        Some(family) if !family.is_empty() => {
+    match explicit_font_family(config) {
+        Some(family) => {
             let effective = resolved_families
                 .get(family)
                 .and_then(|opt| opt.as_deref())
                 .unwrap_or(family);
             base.family(Family::Name(effective))
         }
-        _ => base.family(Family::Monospace),
+        None => base.family(Family::Monospace),
     }
 }
 
@@ -822,11 +828,95 @@ fn detect_locale() -> String {
 
 const MAX_PROBE_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CodepointRange {
+    start: u32,
+    end: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Charset(Vec<CodepointRange>);
+
+impl Charset {
+    fn parse(raw: &str) -> Self {
+        let mut ranges = Vec::new();
+        for token in raw.split_whitespace() {
+            let parsed = if let Some((start_hex, end_hex)) = token.split_once('-') {
+                match (
+                    u32::from_str_radix(start_hex, 16),
+                    u32::from_str_radix(end_hex, 16),
+                ) {
+                    (Ok(start), Ok(end)) if start <= end && end <= 0x10_FFFF => {
+                        Some(CodepointRange { start, end })
+                    }
+                    _ => None,
+                }
+            } else {
+                u32::from_str_radix(token, 16)
+                    .ok()
+                    .filter(|&cp| cp <= 0x10_FFFF)
+                    .map(|cp| CodepointRange { start: cp, end: cp })
+            };
+            if let Some(range) = parsed {
+                ranges.push(range);
+            }
+        }
+        let mut charset = Self(ranges);
+        charset.normalize();
+        charset
+    }
+
+    fn normalize(&mut self) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.0.sort_unstable();
+        let mut write = 0usize;
+        for read in 1..self.0.len() {
+            let next = self.0[read];
+            let prev_end = self.0[write].end;
+            if next.start <= prev_end.saturating_add(1) {
+                self.0[write].end = prev_end.max(next.end);
+            } else {
+                write += 1;
+                self.0[write] = next;
+            }
+        }
+        self.0.truncate(write + 1);
+    }
+
+    fn contains(&self, cp: u32) -> bool {
+        self.0
+            .binary_search_by(|range| {
+                if cp < range.start {
+                    std::cmp::Ordering::Greater
+                } else if cp > range.end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FontIndexEntry {
     family: String,
     path: PathBuf,
-    charset: Vec<(u32, u32)>,
+    charset: Charset,
+}
+
+impl FontIndexEntry {
+    fn covers(&self, cp: u32) -> bool {
+        self.charset.contains(cp)
+    }
+}
+
+enum CandidateLoad {
+    AlreadyLoaded,
+    NewlyLoaded,
+    Failed,
 }
 
 enum FcMatchSeriesOutcome {
@@ -845,64 +935,6 @@ fn kill_and_reap_unavailable(child: &mut std::process::Child) -> FcMatchSeriesOu
     let _ = child.kill();
     let _ = child.wait();
     FcMatchSeriesOutcome::Unavailable
-}
-
-fn parse_fc_charset(raw: &str) -> Vec<(u32, u32)> {
-    let mut intervals = Vec::new();
-    for token in raw.split_whitespace() {
-        let parsed = if let Some((start_hex, end_hex)) = token.split_once('-') {
-            match (
-                u32::from_str_radix(start_hex, 16),
-                u32::from_str_radix(end_hex, 16),
-            ) {
-                (Ok(start), Ok(end)) if start <= end && end <= 0x10_FFFF => Some((start, end)),
-                _ => None,
-            }
-        } else {
-            u32::from_str_radix(token, 16)
-                .ok()
-                .filter(|&cp| cp <= 0x10_FFFF)
-                .map(|cp| (cp, cp))
-        };
-        if let Some(interval) = parsed {
-            intervals.push(interval);
-        }
-    }
-    normalize_intervals(&mut intervals);
-    intervals
-}
-
-fn normalize_intervals(intervals: &mut Vec<(u32, u32)>) {
-    if intervals.is_empty() {
-        return;
-    }
-    intervals.sort_unstable();
-    let mut write = 0usize;
-    for read in 1..intervals.len() {
-        let (next_start, next_end) = intervals[read];
-        let prev_end = intervals[write].1;
-        if next_start <= prev_end.saturating_add(1) {
-            intervals[write].1 = prev_end.max(next_end);
-        } else {
-            write += 1;
-            intervals[write] = (next_start, next_end);
-        }
-    }
-    intervals.truncate(write + 1);
-}
-
-fn charset_contains(intervals: &[(u32, u32)], cp: u32) -> bool {
-    intervals
-        .binary_search_by(|&(start, end)| {
-            if cp < start {
-                std::cmp::Ordering::Greater
-            } else if cp > end {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
 }
 
 fn parse_fc_match_series(stdout_bytes: &[u8]) -> Vec<FontIndexEntry> {
@@ -933,7 +965,7 @@ fn parse_fc_match_series(stdout_bytes: &[u8]) -> Vec<FontIndexEntry> {
         entries.push(FontIndexEntry {
             family,
             path: PathBuf::from(path),
-            charset: parse_fc_charset(charset_str),
+            charset: Charset::parse(charset_str),
         });
     }
     entries
