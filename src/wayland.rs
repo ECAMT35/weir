@@ -378,6 +378,7 @@ impl Drop for ActiveBar {
 }
 
 struct ActiveSeat {
+    seat: wl_seat::WlSeat,
     proxy: ZriverSeatStatusV1,
 }
 
@@ -728,8 +729,23 @@ impl WeirApp {
         let proxy =
             self.river_status_manager
                 .get_river_seat_status(seat, qh, RiverSeatStatusData(seat_id));
-        self.seat_statuses.insert(seat_id, ActiveSeat { proxy });
+        self.seat_statuses.insert(
+            seat_id,
+            ActiveSeat {
+                seat: seat.clone(),
+                proxy,
+            },
+        );
         debug!(seat_id = seat_id.0, "已绑定 zriver_seat_status_v1");
+    }
+
+    /// 在新 `wl_output` 就绪后重建各 **Seat** 的状态订阅，确保合成器补发当前焦点。
+    fn refresh_seat_statuses(&mut self, qh: &QueueHandle<Self>) {
+        if rebind_seat_statuses(&self.river_status_manager, qh, &mut self.seat_statuses) > 0
+            && let Err(err) = self.conn.flush()
+        {
+            warn!("重建 zriver_seat_status_v1 后刷新 Wayland 请求队列失败: {err}");
+        }
     }
 
     /// 归约 **Seat** 状态事件并按焦点变化标记受影响 **Bar** 重绘。
@@ -982,12 +998,15 @@ impl Dispatch2<ZriverSeatStatusV1, WeirApp> for RiverSeatStatusData {
     fn event(
         &self,
         state: &mut WeirApp,
-        _proxy: &ZriverSeatStatusV1,
+        proxy: &ZriverSeatStatusV1,
         event: zriver_seat_status_v1::Event,
         _conn: &Connection,
         _qh: &QueueHandle<WeirApp>,
     ) {
         let seat_id = self.0;
+        if !is_active_seat_proxy(&state.seat_statuses, seat_id, proxy) {
+            return;
+        }
         let domain_event = match event {
             zriver_seat_status_v1::Event::FocusedOutput { output } => {
                 let Some(output_id) = resolve_output_id(state, &output) else {
@@ -1011,6 +1030,43 @@ impl Dispatch2<ZriverSeatStatusV1, WeirApp> for RiverSeatStatusData {
 
         state.apply_seat_event(domain_event);
     }
+}
+
+fn is_active_seat_proxy(
+    seat_statuses: &HashMap<SeatId, ActiveSeat>,
+    seat_id: SeatId,
+    proxy: &ZriverSeatStatusV1,
+) -> bool {
+    seat_statuses
+        .get(&seat_id)
+        .is_some_and(|active| &active.proxy == proxy)
+}
+
+/// 为所有已绑定的 **Seat** 重建 `zriver_seat_status_v1` 代理并销毁旧代理。
+///
+/// 根据 `river-status-unstable-v1` 协议，合成器仅对创建订阅时客户端已绑定的
+/// `wl_output` 推送 `focused_output`；当热插拔或 `kanshi` 等工具启用新输出时，
+/// 通过重建订阅促使合成器重新下发当前焦点。
+fn rebind_seat_statuses(
+    river_status_manager: &ZriverStatusManagerV1,
+    qh: &QueueHandle<WeirApp>,
+    seat_statuses: &mut HashMap<SeatId, ActiveSeat>,
+) -> usize {
+    let count = seat_statuses.len();
+    for (&seat_id, active_seat) in seat_statuses.iter_mut() {
+        let replacement = river_status_manager.get_river_seat_status(
+            &active_seat.seat,
+            qh,
+            RiverSeatStatusData(seat_id),
+        );
+        let previous = std::mem::replace(&mut active_seat.proxy, replacement);
+        previous.destroy();
+        debug!(
+            seat_id = seat_id.0,
+            "新 Output 就绪，已重建 zriver_seat_status_v1 以同步焦点"
+        );
+    }
+    count
 }
 
 fn resolve_output_id(state: &WeirApp, output: &wl_output::WlOutput) -> Option<OutputId> {
@@ -1171,6 +1227,7 @@ impl OutputHandler for WeirApp {
         output: wl_output::WlOutput,
     ) {
         self.sync_output_bar(qh, &output);
+        self.refresh_seat_statuses(qh);
     }
 
     fn update_output(
@@ -1660,5 +1717,145 @@ mod tests {
 
         // 主 Output 保持 1.25x，不受副 Output 变更影响
         assert_eq!(main_bar.physical_dimensions(640, 26), (800, 33));
+    }
+
+    fn push_wl_packet(buf: &mut Vec<u8>, obj_id: u32, opcode: u16, payload: &[u8]) {
+        let size = u32::try_from(8 + payload.len()).expect("packet size fits u16");
+        buf.extend_from_slice(&obj_id.to_le_bytes());
+        buf.extend_from_slice(&((size << 16) | u32::from(opcode)).to_le_bytes());
+        buf.extend_from_slice(payload);
+    }
+
+    fn push_wl_string(buf: &mut Vec<u8>, text: &str) {
+        let raw_len = u32::try_from(text.len() + 1).expect("string len fits u32");
+        buf.extend_from_slice(&raw_len.to_le_bytes());
+        buf.extend_from_slice(text.as_bytes());
+        buf.push(0);
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    }
+
+    #[test]
+    fn rebind_seat_statuses_replaces_proxy_destroys_old_and_filters_stale_events() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (client_sock, mut server_sock) = UnixStream::pair().expect("create unix stream pair");
+        server_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set server read timeout");
+
+        let server_thread = std::thread::spawn(move || {
+            // 读取 wl_display.get_registry(2) + wl_display.sync(3)（共 24 字节）
+            let mut init_req = [0u8; 24];
+            server_sock
+                .read_exact(&mut init_req)
+                .expect("read initial handshake");
+
+            let mut reply = Vec::new();
+            let mut global_seat = Vec::new();
+            global_seat.extend_from_slice(&1u32.to_le_bytes());
+            push_wl_string(&mut global_seat, "wl_seat");
+            global_seat.extend_from_slice(&1u32.to_le_bytes());
+            push_wl_packet(&mut reply, 2, 0, &global_seat);
+
+            let mut global_mgr = Vec::new();
+            global_mgr.extend_from_slice(&2u32.to_le_bytes());
+            push_wl_string(&mut global_mgr, "zriver_status_manager_v1");
+            global_mgr.extend_from_slice(&4u32.to_le_bytes());
+            push_wl_packet(&mut reply, 2, 0, &global_mgr);
+
+            // wl_callback(3).done(0) 与 wl_display(1).delete_id(3)
+            push_wl_packet(&mut reply, 3, 0, &0u32.to_le_bytes());
+            push_wl_packet(&mut reply, 1, 1, &3u32.to_le_bytes());
+            server_sock.write_all(&reply).expect("write mock globals");
+            server_sock.flush().expect("flush mock globals");
+
+            let mut wire = Vec::new();
+            server_sock
+                .read_to_end(&mut wire)
+                .expect("read client requests");
+            let mut packets = Vec::new();
+            let mut offset = 0usize;
+            while offset + 8 <= wire.len() {
+                let obj = u32::from_le_bytes([
+                    wire[offset],
+                    wire[offset + 1],
+                    wire[offset + 2],
+                    wire[offset + 3],
+                ]);
+                let word = u32::from_le_bytes([
+                    wire[offset + 4],
+                    wire[offset + 5],
+                    wire[offset + 6],
+                    wire[offset + 7],
+                ]);
+                let size = usize::try_from(word >> 16).expect("size");
+                let opcode = u16::try_from(word & 0xffff).expect("opcode");
+                assert!(size >= 8 && offset + size <= wire.len());
+                packets.push((obj, opcode));
+                offset += size;
+            }
+            packets
+        });
+
+        let conn = Connection::from_socket(client_sock).expect("connect over mock socket");
+        let (globals, event_queue) =
+            registry_queue_init::<WeirApp>(&conn).expect("registry init against mock server");
+        let qh = event_queue.handle();
+
+        let seat_state = SeatState::new(&globals, &qh);
+        let seat = seat_state.seats().next().expect("mock wl_seat present");
+        let seat_id = SeatId(seat.id().protocol_id());
+        let river_status_manager: ZriverStatusManagerV1 = globals
+            .bind(&qh, 1..=4, RiverStatusManagerData)
+            .expect("bind zriver_status_manager_v1");
+        let mgr_id = river_status_manager.id().protocol_id();
+
+        let old_proxy =
+            river_status_manager.get_river_seat_status(&seat, &qh, RiverSeatStatusData(seat_id));
+        let old_id = old_proxy.id().protocol_id();
+        let mut seat_statuses = HashMap::from([(
+            seat_id,
+            ActiveSeat {
+                seat,
+                proxy: old_proxy.clone(),
+            },
+        )]);
+        assert!(is_active_seat_proxy(&seat_statuses, seat_id, &old_proxy));
+
+        assert_eq!(
+            rebind_seat_statuses(&river_status_manager, &qh, &mut seat_statuses),
+            1
+        );
+        let new_proxy = seat_statuses
+            .get(&seat_id)
+            .expect("rebound seat entry")
+            .proxy
+            .clone();
+        let new_id = new_proxy.id().protocol_id();
+        assert_ne!(new_id, old_id);
+        assert!(!is_active_seat_proxy(&seat_statuses, seat_id, &old_proxy));
+        assert!(is_active_seat_proxy(&seat_statuses, seat_id, &new_proxy));
+
+        conn.flush().expect("flush wayland requests");
+        drop(seat_statuses);
+        drop(river_status_manager);
+        drop(seat_state);
+        drop(globals);
+        drop(event_queue);
+        drop(conn);
+
+        let packets = server_thread.join().expect("server thread join");
+        let bind_count = packets
+            .iter()
+            .filter(|&&(obj, opcode)| obj == mgr_id && opcode == 2)
+            .count();
+        assert_eq!(bind_count, 2, "expected initial bind plus rebind request");
+        assert!(
+            packets.contains(&(old_id, 0)),
+            "expected old zriver_seat_status_v1 proxy to send destroy"
+        );
     }
 }

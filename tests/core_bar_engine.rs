@@ -1720,3 +1720,63 @@ left = { exec = ["sh", "-c", "printf '%s' \"$1\" | wl-copy", "_", "{status}"] }
         )))
     );
 }
+
+#[test]
+fn output_swap_clears_removed_focus_and_restores_focused_frame_after_seat_resync() {
+    let cfg = BarConfig {
+        tag_labels: vec!["1".into(), "2".into()],
+        ..BarConfig::default()
+    };
+
+    let mut engine = BarEngine::new(cfg);
+    let mut measurer = FixedWidthMeasurer { char_width: 8 };
+    let edp = OutputId(1);
+    let hdmi = OutputId(2);
+    let seat = SeatId(1);
+    let t1 = TagNumber::new(1).expect("tag 1");
+
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: edp });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: edp,
+        name: Some("eDP-1".into()),
+    });
+    engine.apply_event(CompositorEvent::SeatAdded { seat_id: seat });
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: edp,
+    });
+    assert!(
+        engine
+            .build_frame(edp, 640, 24, &mut measurer)
+            .expect("edp frame should build")
+            .focused
+    );
+
+    // 模拟 kanshi 禁用旧输出并接入新输出：移除旧输出后引擎不再残留失效焦点
+    engine.apply_event(CompositorEvent::OutputRemoved { output_id: edp });
+    engine.apply_event(CompositorEvent::OutputAdded { output_id: hdmi });
+    engine.apply_event(CompositorEvent::OutputName {
+        output_id: hdmi,
+        name: Some("HDMI-A-1".into()),
+    });
+    engine.apply_event(CompositorEvent::OutputFocusedTags {
+        output_id: hdmi,
+        tags: TagMask::from_tag(t1),
+    });
+
+    let before_resync = engine
+        .build_frame(hdmi, 640, 24, &mut measurer)
+        .expect("hdmi frame should build");
+    assert!(!before_resync.focused);
+
+    // 新输出就绪后重建 Seat 状态监听，合成器补发 FocusedOutput 后恢复高亮聚焦状态
+    engine.apply_event(CompositorEvent::SeatFocusedOutput {
+        seat_id: seat,
+        output_id: hdmi,
+    });
+    let after_resync = engine
+        .build_frame(hdmi, 640, 24, &mut measurer)
+        .expect("hdmi frame should build");
+    assert!(after_resync.focused);
+    assert_eq!(after_resync.tags[0].state, TagVisualState::Focused);
+}
