@@ -266,13 +266,13 @@ update_temperature() {
     fi
     local value=$((raw_temp / 1000))
     if [[ "$value" -ge 75 ]]; then
-        temperature=$(colorize "#f38ba8" "${value}℃")
+        temperature=$(colorize "#f38ba8" "${value}°C")
     elif [[ "$value" -ge 55 ]]; then
-        temperature=$(colorize "#f9e2af" "${value}℃")
+        temperature=$(colorize "#f9e2af" "${value}°C")
     elif [[ "$value" -ge 40 ]]; then
-        temperature="${value}℃"
+        temperature="${value}°C"
     else
-        temperature="${value}℃"
+        temperature="${value}°C"
     fi
 }
 
